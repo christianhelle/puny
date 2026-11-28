@@ -1,6 +1,6 @@
 //! Aggregates the fast test modules run under zig build test.
 //! Kept out of the root module so main.zig stays focused on
-//! production entry-point and orchestration logic.
+//! production entry-point and dispatch logic.
 test "include core session tests" {
     _ = @import("../core/session.zig");
 }
