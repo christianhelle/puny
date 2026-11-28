@@ -278,7 +278,6 @@ fn run(init: std.process.Init) !u8 {
     crash_prompt.offer(arena, init.io, init.environ_map, .{
         .oneshot = parsed.oneshot,
         .review = parsed.review,
-        .orchestrate = parsed.orchestrate,
         .mock = parsed.mock,
         .prefilled_prompt = parsed.prompt != null,
         .terminal = std.Io.File.stdin().isTty(init.io) catch false,
@@ -458,11 +457,11 @@ fn printPendingUpdateNotice(
     stdout_writer.flush() catch {};
 }
 
-/// The process exit code: a review or orchestrate run reports its verdict, an
+/// The process exit code: a review run reports its verdict, an
 /// unreached verdict being an operational failure; a one-shot run reports one
 /// when it ran a review. Everything else succeeded by getting here.
 fn exitCode(parsed: cli.Options, review_outcome: ?branch_review.Outcome) u8 {
-    if (parsed.review or parsed.orchestrate) {
+    if (parsed.review) {
         const outcome: branch_review.Outcome = review_outcome orelse .operational_failure;
         return outcome.exitCode();
     }
@@ -1003,11 +1002,10 @@ test "formatDuration boundary between ms and s" {
     try std.testing.expectEqualStrings("999 ms", result);
 }
 
-test "exitCode reports a review or orchestrate verdict and treats none as a failure" {
+test "exitCode reports a review verdict and treats none as a failure" {
     try std.testing.expectEqual(@as(u8, 0), exitCode(.{ .review = true }, .merge_worthy));
     try std.testing.expectEqual(@as(u8, 1), exitCode(.{ .review = true }, .rejected));
     try std.testing.expectEqual(@as(u8, 2), exitCode(.{ .review = true }, null));
-    try std.testing.expectEqual(@as(u8, 2), exitCode(.{ .orchestrate = true }, null));
 }
 
 test "exitCode reports a one-shot review verdict and succeeds otherwise" {

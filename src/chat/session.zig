@@ -26,7 +26,6 @@ const instructions = @import("../agents/instructions.zig");
 const sigint = @import("../core/sigint.zig");
 const skills = @import("../skills/skills.zig");
 const branch_review = @import("../review/review.zig");
-const orchestrate = @import("orchestrate.zig");
 const compact = @import("compact.zig");
 const help = @import("../tui/help.zig");
 const cancel = @import("../core/cancel.zig");
@@ -50,6 +49,16 @@ const TurnResult = enum {
     exit,
 };
 
+/// What one agentic turn reports back to its caller.
+const TurnReport = struct {
+    cancelled: bool = false,
+    had_error: bool = false,
+    /// The turn stopped at its model request limit with the model's work
+    /// unfinished, so what it left behind is partial.
+    incomplete: bool = false,
+    exited: bool = false,
+};
+
 pub const ChatSession = struct {
     ctx: ChatLoopContext,
 
@@ -68,18 +77,6 @@ pub const ChatSession = struct {
         }
         var loaded_skills = std.StringHashMapUnmanaged(void){};
         defer loaded_skills.deinit(ctx.arena);
-        var pending_orchestrate: ?orchestrate.Spec = null;
-
-        if (ctx.parsed.orchestrate) {
-            pending_prompt = null;
-            _ = try runOrchestrate(ctx, .{
-                .task = ctx.parsed.prompt orelse "",
-                .max_iterations = ctx.parsed.max_iterations,
-            });
-            finalizeSession(ctx);
-            return;
-        }
-
         // One prompt per pass. Ends on Ctrl+C, end of input, /exit, or after
         // the first turn of a one-shot run; a turn error propagates.
         while (true) {
@@ -486,50 +483,6 @@ pub const ChatSession = struct {
                         },
                     }
                 },
-                .begin_orchestrate => |text| {
-                    const spec = orchestrate.parseCommand(text) catch |err| {
-                        try ctx.stdout_writer.print("\n{s}\n{s}", .{ orchestrate.parseError(err), orchestrate.usage });
-                        try ctx.stdout_writer.flush();
-                        if (ctx.parsed.oneshot) {
-                            ctx.review_outcome.* = .operational_failure;
-                            finalizeSession(ctx);
-                            return;
-                        }
-                        continue;
-                    };
-
-                    if (spec.plan) {
-                        // Planning is an interview the REPL has to drive, so the
-                        // run starts once the model saves the PRD. Handing off
-                        // through plan.md keeps the same artifact contract the
-                        // phases use. Reuses the /plan dispatch so the planning
-                        // setup lives in exactly one place.
-                        pending_orchestrate = spec;
-                        core_session.setWriteBlocked(true);
-                        _ = try commands.dispatch(.{ .plan = spec.task }, .{
-                            .arena = ctx.arena,
-                            .messages_alloc = ctx.messages_arena.allocator(),
-                            .messages_arena = ctx.messages_arena,
-                            .io = ctx.io,
-                            .stdout_writer = ctx.stdout_writer,
-                            .messages = ctx.messages,
-                            .mode = ctx.mode,
-                            .oneshot = ctx.parsed.oneshot,
-                            .cfg = ctx.cfg,
-                            .session_prd_path = ctx.session.prd_path,
-                        });
-                        try ctx.stdout_writer.print("Orchestrate starts once the PRD is saved.\n", .{});
-                        try ctx.stdout_writer.flush();
-                    } else {
-                        _ = try runOrchestrate(ctx, spec);
-                        if (ctx.parsed.oneshot) {
-                            finalizeSession(ctx);
-                            return;
-                        }
-                        if (sigint.isTriggered()) sigint.clear();
-                        continue;
-                    }
-                },
                 .run_chat_turn => {},
             }
 
@@ -566,26 +519,6 @@ pub const ChatSession = struct {
                 continue;
             };
             if (turn_result == .exit) return;
-
-            // `/orchestrate --plan` waits here: the planning interview runs as
-            // ordinary turns, and the run begins the moment save_prd lands a
-            // plan in the session directory. Leaving planning mode any other
-            // way cancels it.
-            if (pending_orchestrate) |pending| {
-                if (ctx.mode.* != .planning) {
-                    pending_orchestrate = null;
-                } else if (core_session.sessionHasPlan(ctx.io, ctx.session.dir)) {
-                    pending_orchestrate = null;
-                    try ctx.stdout_writer.print("\nPRD saved. Starting orchestrate.\n", .{});
-                    try ctx.stdout_writer.flush();
-                    _ = try runOrchestrate(ctx, .{ .max_iterations = pending.max_iterations });
-                    if (ctx.parsed.oneshot) {
-                        finalizeSession(ctx);
-                        return;
-                    }
-                    if (sigint.isTriggered()) sigint.clear();
-                }
-            }
         }
     }
 };
@@ -750,16 +683,13 @@ fn loopFinished(model_done: bool, delivered: usize, model_requests: u32) bool {
     return model_done and delivered == 0;
 }
 
-/// Orchestrate phases reset their context, reviews need an uninterrupted
-/// verdict, and a one-shot run has no next prompt, so typed lines only join an
-/// ordinary chat loop. Elsewhere, and once the user has cancelled, they wait
-/// for the next prompt.
-fn injectsTyped(honor_oneshot: bool, oneshot: bool, review_active: bool, cancelled: bool) bool {
-    return honor_oneshot and !oneshot and !review_active and !cancelled;
+/// Reviews need an uninterrupted verdict, and a one-shot run has no next
+/// prompt, so typed lines only join an ordinary chat loop. Once the user has
+/// cancelled, they wait for the next prompt.
+fn injectsTyped(oneshot: bool, review_active: bool, cancelled: bool) bool {
+    return !oneshot and !review_active and !cancelled;
 }
 
-/// Drives one agentic turn. `honor_oneshot` is false for orchestrate phases,
-/// which run several turns inside a single `--oneshot` invocation.
 /// Token and credit totals across every model request of one agentic turn,
 /// for the footer printed when it completes.
 const TurnTally = struct {
@@ -835,7 +765,7 @@ fn deliverTypedLines(ctx: *ChatLoopContext) ![]const []const u8 {
 }
 
 /// Saves the verdict of a review this turn ran, or records why it has none.
-fn finishActiveReview(ctx: *ChatLoopContext, report: orchestrate.TurnReport) !void {
+fn finishActiveReview(ctx: *ChatLoopContext, report: TurnReport) !void {
     std.debug.assert(branch_review.isActive());
     const saved = if (report.cancelled or report.had_error or report.incomplete)
         try branch_review.failActive(
@@ -906,7 +836,7 @@ fn abandonTurn(ctx: *ChatLoopContext, usage: ?openai.TurnUsage, reason: AbandonR
     }
 }
 
-fn runTurn(ctx: *ChatLoopContext, honor_oneshot: bool) !orchestrate.TurnReport {
+fn runTurn(ctx: *ChatLoopContext) !TurnReport {
     var turn_complete = false;
     var turn_cancelled = false;
     var turn_had_error = false;
@@ -977,7 +907,6 @@ fn runTurn(ctx: *ChatLoopContext, honor_oneshot: bool) !orchestrate.TurnReport {
         // than joining a turn that cannot answer them.
         var delivered: []const []const u8 = &.{};
         if (!at_request_limit and injectsTyped(
-            honor_oneshot,
             ctx.parsed.oneshot,
             branch_review.isActive(),
             cancel.isCancelled(),
@@ -995,7 +924,7 @@ fn runTurn(ctx: *ChatLoopContext, honor_oneshot: bool) !orchestrate.TurnReport {
         }
     }
 
-    const report: orchestrate.TurnReport = .{
+    const report: TurnReport = .{
         .cancelled = turn_cancelled,
         .had_error = turn_had_error,
         .incomplete = turn_incomplete,
@@ -1006,7 +935,7 @@ fn runTurn(ctx: *ChatLoopContext, honor_oneshot: bool) !orchestrate.TurnReport {
     // A one-shot run ends here, and `finalizeSession` saves exactly the state
     // this turn just produced. Saving first would serialize the whole
     // conversation and rewrite the whole index twice over, back to back.
-    if (honor_oneshot and ctx.parsed.oneshot) {
+    if (ctx.parsed.oneshot) {
         finalizeSession(ctx);
         var exited = report;
         exited.exited = true;
@@ -1021,7 +950,7 @@ fn runTurn(ctx: *ChatLoopContext, honor_oneshot: bool) !orchestrate.TurnReport {
 }
 
 fn runChatTurn(ctx: *ChatLoopContext) !TurnResult {
-    const report = try runTurn(ctx, true);
+    const report = try runTurn(ctx);
     return if (report.exited) .exit else .continue_loop;
 }
 
@@ -1137,8 +1066,7 @@ fn rebuildProvider(ctx: *ChatLoopContext, api_key: []const u8) void {
 /// Tears down and rebuilds the provider around a `messages_arena` reset.
 ///
 /// The provider is allocated from `messages_arena`, so resetting the arena
-/// without this dance leaves a dangling client. Shared by `/reset` and by the
-/// orchestrate loop, which starts every phase from a clean conversation.
+/// without this dance leaves a dangling client. Used by `/reset`.
 fn recycleMessagesArena(ctx: *ChatLoopContext) !void {
     // Resolved first, so a key that cannot be read fails before anything is torn down.
     const new_api_key = resolver.retainedApiKey(ctx.prov, try resolver.resolveApiKey(ctx.arena, ctx.io, ctx.parsed, ctx.cfg.*, ctx.model_provider.*, resolver.apiKeyEnv(ctx.init.environ_map, ctx.model_provider.*)));
@@ -1199,37 +1127,6 @@ pub fn appendBaseContext(
             try messages.append(messages_alloc, .{ .system = labeled });
         }
     }
-}
-
-/// Gives the next orchestrate phase a clean conversation while keeping the
-/// session itself: same directory, same `plan.md`, same accumulated token
-/// stats, same prompt history. That is what separates a phase boundary from
-/// `/reset`, which mints a whole new session.
-fn resetContextForPhase(ctx: *ChatLoopContext) anyerror!void {
-    persistence.saveMessages(ctx) catch |err| warnSaveFailed("conversation", err);
-    try recycleMessagesArena(ctx);
-    ctx.context_budget.resetUsage();
-    try installBaseContext(ctx);
-}
-
-/// One agentic turn that ignores `--oneshot`. The orchestrate loop drives
-/// several turns inside a single invocation, so it cannot use `runChatTurn`,
-/// which finalizes and exits the session as soon as a one-shot turn completes.
-fn runManagedTurn(ctx: *ChatLoopContext) anyerror!orchestrate.TurnReport {
-    return runTurn(ctx, false);
-}
-
-/// Starts an orchestrate run and records its verdict for the process exit code.
-fn runOrchestrate(ctx: *ChatLoopContext, spec: orchestrate.Spec) !orchestrate.Status {
-    const status = try orchestrate.run(ctx, spec, .{
-        .run_turn = runManagedTurn,
-        .reset_context = resetContextForPhase,
-    });
-    ctx.review_outcome.* = status.toOutcome();
-    persistence.saveMessages(ctx) catch |err| warnSaveFailed("conversation", err);
-    persistence.saveSessionMeta(ctx) catch |err| warnSaveFailed("session metadata", err);
-    upsertCurrentSession(ctx);
-    return status;
 }
 
 fn enterReviewMode(ctx: *ChatLoopContext) !void {
@@ -1760,17 +1657,16 @@ test "the loop finishes once the turn reaches its model request limit" {
 }
 
 test "typed lines are injected into an ordinary chat loop" {
-    try std.testing.expect(injectsTyped(true, false, false, false));
+    try std.testing.expect(injectsTyped(false, false, false));
 }
 
-test "typed lines are held for orchestrate phases, one-shot runs and reviews" {
-    try std.testing.expect(!injectsTyped(false, false, false, false));
-    try std.testing.expect(!injectsTyped(true, true, false, false));
-    try std.testing.expect(!injectsTyped(true, false, true, false));
+test "typed lines are held for one-shot runs and reviews" {
+    try std.testing.expect(!injectsTyped(true, false, false));
+    try std.testing.expect(!injectsTyped(false, true, false));
 }
 
 test "typed lines are held when a cancel is pending" {
-    try std.testing.expect(!injectsTyped(true, false, false, true));
+    try std.testing.expect(!injectsTyped(false, false, true));
 }
 
 test "a line typed during a tool call reaches the model on the next request" {

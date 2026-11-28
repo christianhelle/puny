@@ -93,9 +93,9 @@ pub const Preconditions = union(enum) {
     invalid: Failure,
 };
 
-/// Checks the three cheap branch preconditions shared by review mode and the
-/// orchestrate loop: inside a Git repository, on a named branch, and not on
-/// main. Kept separate from `prepareAt` so orchestrate can preflight without
+/// Checks the three cheap branch preconditions for review mode: inside a Git
+/// repository, on a named branch, and not on main. Kept separate from
+/// `prepareAt` so a caller can preflight without
 /// paying for the `git fetch` a full preparation performs. `label` opens each
 /// message so the caller names itself.
 pub fn checkRepoPreconditions(

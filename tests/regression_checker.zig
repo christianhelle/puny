@@ -265,7 +265,7 @@ const GitFixture = struct {
                 }
                 if (kind == .feature_dirty) {
                     // Uncommitted work the model would otherwise leave behind,
-                    // so the orchestrate backstop commit has something to sweep.
+                    // so the commit-sweep check has something to sweep.
                     const dirty_path = try std.fs.path.join(allocator, &.{ worktree, "dirty.txt" });
                     defer allocator.free(dirty_path);
                     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dirty_path, .data = "dirty\n" });

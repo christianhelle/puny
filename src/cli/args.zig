@@ -5,8 +5,6 @@ const openai = @import("../providers/openai.zig");
 const effort_picker = @import("../tui/effort_picker.zig");
 const brand = @import("../tui/brand.zig");
 
-pub const default_max_iterations: usize = 5;
-
 pub const Options = struct {
     provider: ?[]const u8 = null,
     url: ?[]const u8 = null,
@@ -20,8 +18,6 @@ pub const Options = struct {
     system_prompt: ?[]const u8 = null,
     oneshot: bool = false,
     review: bool = false,
-    orchestrate: bool = false,
-    max_iterations: usize = default_max_iterations,
     max_context: ?usize = null,
     context_tier: ?provider.ContextTier = null,
     mock: bool = false,
@@ -70,23 +66,8 @@ pub fn validate(opts: Options) !void {
     if (opts.prompt != null and opts.prompt_file != null) {
         return error.ConflictingPrompts;
     }
-    if (opts.oneshot and !opts.review and !opts.orchestrate and opts.prompt == null and opts.prompt_file == null) {
+    if (opts.oneshot and !opts.review and opts.prompt == null and opts.prompt_file == null) {
         return error.OneshotRequiresPrompt;
-    }
-    if (opts.orchestrate and opts.review) {
-        return error.OrchestrateConflictsReview;
-    }
-    if (opts.orchestrate and (opts.session != null or opts.do_resume or opts.prune)) {
-        return error.OrchestrateConflictsSession;
-    }
-    if (opts.orchestrate and (opts.upgrade or opts.force_upgrade)) {
-        return error.OrchestrateConflictsOperation;
-    }
-    if (opts.orchestrate and opts.prompt == null and opts.prompt_file == null) {
-        return error.OrchestrateRequiresPrompt;
-    }
-    if (opts.max_iterations == 0) {
-        return error.InvalidMaxIterations;
     }
     if (opts.max_context == 0) {
         return error.InvalidMaxContext;
@@ -132,14 +113,6 @@ pub fn parseArgs(io: std.Io, environ_map: *const std.process.Environ.Map, args: 
         } else if (std.mem.eql(u8, arg, "--review")) {
             opts.review = true;
             opts.oneshot = true;
-        } else if (std.mem.eql(u8, arg, "--orchestrate")) {
-            opts.orchestrate = true;
-            opts.oneshot = true;
-        } else if (std.mem.eql(u8, arg, "--max-iterations")) {
-            i += 1;
-            if (i >= args.len) fatal(io, "Missing value for {s}\n\n", .{arg});
-            opts.max_iterations = std.fmt.parseInt(usize, args[i], 10) catch
-                fatal(io, "Invalid value for --max-iterations: {s}\n\n", .{args[i]});
         } else if (std.mem.eql(u8, arg, "--max-context")) {
             i += 1;
             if (i >= args.len) fatal(io, "Missing value for {s}\n\n", .{arg});
@@ -215,11 +188,6 @@ pub fn parseArgs(io: std.Io, environ_map: *const std.process.Environ.Map, args: 
         error.ReviewConflictsOperation => fatal(io, "--review cannot be combined with upgrade options\n\n", .{}),
         error.ConflictingPrompts => fatal(io, "Cannot use both --prompt and --prompt-file\n\n", .{}),
         error.OneshotRequiresPrompt => fatal(io, "--oneshot requires --prompt or --prompt-file\n\n", .{}),
-        error.OrchestrateRequiresPrompt => fatal(io, "--orchestrate requires --prompt or --prompt-file\n\n", .{}),
-        error.OrchestrateConflictsReview => fatal(io, "--orchestrate cannot be combined with --review\n\n", .{}),
-        error.OrchestrateConflictsSession => fatal(io, "--orchestrate cannot be combined with session or prune options\n\n", .{}),
-        error.OrchestrateConflictsOperation => fatal(io, "--orchestrate cannot be combined with upgrade options\n\n", .{}),
-        error.InvalidMaxIterations => fatal(io, "--max-iterations must be greater than zero\n\n", .{}),
         error.InvalidMaxContext => fatal(io, "--max-context must be greater than zero\n\n", .{}),
     };
 
@@ -309,8 +277,6 @@ pub fn writeHelp(writer: *std.Io.Writer) !void {
         \\      --system-prompt <text>   Override the system prompt for this session
         \\  -1, --oneshot, --one-shot    Exit after processing the prompt (requires --prompt or --prompt-file)
         \\      --review                 Review the current branch against the latest origin/main and exit
-        \\      --orchestrate            Implement, review, and fix the current branch until merge worthy
-        \\      --max-iterations <n>     Maximum review iterations for --orchestrate; a fix runs between reviews (default 5)
         \\      --max-context <tokens>   Context window budget; the conversation is compacted near it (CLI > config > model)
         \\      --context-tier <tier>    default or long: budget a model's larger, pricier long-context window (GitHub Copilot)
         \\  -M, --mock                   Use mock provider (no network calls, for testing)
@@ -342,7 +308,6 @@ const Example = struct { cmd: []const u8, desc: []const u8 };
 const examples = [_]Example{
     .{ .cmd = "puny --provider ollama --url http://gpu-box:11434 -m <model>", .desc = "Use Ollama running on another machine" },
     .{ .cmd = "puny -m <model> --prompt-file spec.md --oneshot", .desc = "Run a spec file as one scripted, non-interactive task" },
-    .{ .cmd = "puny --orchestrate --prompt-file spec.md --max-iterations 3", .desc = "Implement a spec, with up to 3 review/fix rounds" },
     .{ .cmd = "puny --chat-log --effort low --oneshot -p \"summarise README.md\"", .desc = "Quick, cheap one-off question with the conversation logged" },
     .{ .cmd = "puny --provider copilot --context-tier long --effort high", .desc = "Use Copilot's large context window with deeper reasoning" },
     .{ .cmd = "puny --prune --session <id>", .desc = "Delete old sessions but keep one" },
@@ -772,8 +737,6 @@ test "writeHelp ends with the combined-flag examples after options" {
         \\      Use Ollama running on another machine
         \\  puny -m <model> --prompt-file spec.md --oneshot
         \\      Run a spec file as one scripted, non-interactive task
-        \\  puny --orchestrate --prompt-file spec.md --max-iterations 3
-        \\      Implement a spec, with up to 3 review/fix rounds
         \\  puny --chat-log --effort low --oneshot -p "summarise README.md"
         \\      Quick, cheap one-off question with the conversation logged
         \\  puny --provider copilot --context-tier long --effort high
@@ -824,7 +787,7 @@ test "help examples combine at least two documented flags and fit 100 columns" {
     const examples_at = std.mem.indexOf(u8, text, "Examples:").?;
     const options = text[options_at..examples_at];
 
-    try std.testing.expectEqual(@as(usize, 6), examples.len);
+    try std.testing.expectEqual(@as(usize, 5), examples.len);
     for (examples) |example| {
         try std.testing.expect(example.cmd.len + 2 <= 100);
         try std.testing.expect(example.desc.len + 6 <= 100);

@@ -12,8 +12,7 @@ pub fn trigger() void {
 }
 
 /// Clears a delivered interrupt so the caller can absorb it instead of letting
-/// the chat loop tear the session down on its next pass. Only the orchestrate
-/// abort path uses this: it stops an interactive run and returns to the prompt.
+/// the chat loop tear the session down on its next pass.
 pub fn clear() void {
     @atomicStore(bool, &triggered, false, .monotonic);
 }
