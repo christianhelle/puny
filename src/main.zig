@@ -42,7 +42,6 @@ const instructions = @import("agents/instructions.zig");
 const skills = @import("skills/skills.zig");
 const completion = @import("tui/completion.zig");
 const tools = @import("tools/root.zig");
-const branch_review = @import("review/review.zig");
 const welcome = @import("tui/welcome.zig");
 const crash_prompt = @import("tui/crash_prompt.zig");
 const ansi = @import("tui/ansi.zig");
@@ -60,18 +59,8 @@ const ChatLog = session.ChatLog;
 
 pub fn main(init: std.process.Init) !u8 {
     return run(init) catch |err| {
-        const arena = init.arena.allocator();
-        crash.record(init.io, arena, init.environ_map, @errorName(err));
-        if (!branch_review.isActive()) return err;
-        const reason = try std.fmt.allocPrint(arena, "Review execution failed: {s}", .{@errorName(err)});
-        const saved = branch_review.finish(arena, init.io, reason) catch |write_err| {
-            branch_review.reset();
-            printStandaloneReviewWriteError(init.io, write_err);
-            return 2;
-        };
-        branch_review.reset();
-        printStandaloneReviewResult(init.io, saved);
-        return 2;
+        crash.record(init.io, init.arena.allocator(), init.environ_map, @errorName(err));
+        return err;
     };
 }
 
@@ -118,17 +107,6 @@ fn run(init: std.process.Init) !u8 {
     // content becomes the pending prompt, exactly like `--prompt`.
     if (parsed.prompt_file) |source| {
         parsed.prompt = loadPromptFileOrExit(arena, init.io, source);
-    }
-
-    var startup_review_scope: ?branch_review.Scope = null;
-    if (parsed.review) {
-        switch (try prepareStartupReview(arena, init.io)) {
-            .exit => |code| return code,
-            .ready => |scope| {
-                startup_review_scope = scope;
-                parsed.prompt = branch_review.request_prompt;
-            },
-        }
     }
 
     var debug_buffer: [4096]u8 = undefined;
@@ -233,8 +211,7 @@ fn run(init: std.process.Init) !u8 {
 
     var session_restored = false;
     var restore_incomplete = false;
-    var agent_mode: AgentMode = if (startup_review_scope != null) .review else .build;
-    var review_outcome: ?branch_review.Outcome = null;
+    var agent_mode: AgentMode = .build;
     var messages: std.ArrayList(openai.Message) = .empty;
     defer messages.deinit(messages_arena);
 
@@ -277,7 +254,6 @@ fn run(init: std.process.Init) !u8 {
 
     crash_prompt.offer(arena, init.io, init.environ_map, .{
         .oneshot = parsed.oneshot,
-        .review = parsed.review,
         .mock = parsed.mock,
         .prefilled_prompt = parsed.prompt != null,
         .terminal = std.Io.File.stdin().isTty(init.io) catch false,
@@ -306,9 +282,6 @@ fn run(init: std.process.Init) !u8 {
     var planning_tool_definitions = try buildPlanningToolDefinitions(arena, parsed.no_skills);
     defer planning_tool_definitions.deinit(arena);
 
-    var review_tool_definitions = try buildReviewToolDefinitions(arena, parsed.no_skills);
-    defer review_tool_definitions.deinit(arena);
-
     var skill_registry = skills.Registry.init(arena);
     defer skill_registry.deinit();
     if (!parsed.no_skills) try scanSkills(arena, init.io, init.environ_map, &skill_registry);
@@ -327,13 +300,6 @@ fn run(init: std.process.Init) !u8 {
             &skill_registry,
             &messages,
         );
-        if (startup_review_scope) |scope| {
-            core_sess.setWriteBlocked(true);
-            const review_prompt = try cfg.resolvePrompt(messages_arena, "review", prompts.review);
-            try messages.append(messages_arena, .{ .system = review_prompt });
-            const review_context = try branch_review.buildPromptContext(messages_arena, scope);
-            try messages.append(messages_arena, .{ .system = review_context });
-        }
     } else if (parsed.system_prompt != null) {
         const system_prompt = try cfg.resolvePrompt(messages_arena, "system", prompts.system);
         overrideRestoredSystemPrompt(messages.items, system_prompt);
@@ -363,10 +329,8 @@ fn run(init: std.process.Init) !u8 {
         .reasoning_effort = &reasoning_effort,
         .full_tool_definitions = &full_tool_definitions,
         .planning_tool_definitions = &planning_tool_definitions,
-        .review_tool_definitions = &review_tool_definitions,
         .messages = &messages,
         .mode = &agent_mode,
-        .review_outcome = &review_outcome,
         .restore_incomplete = restore_incomplete,
         .session = &current_session,
         .session_stats = &session_stats,
@@ -384,7 +348,7 @@ fn run(init: std.process.Init) !u8 {
     try chat_session.run();
 
     printPendingUpdateNotice(init.io, arena, init.environ_map, stdout_writer);
-    return exitCode(parsed, review_outcome);
+    return 0;
 }
 
 /// Loads skills from the user's and the repository's `.agents/skills`.
@@ -457,20 +421,6 @@ fn printPendingUpdateNotice(
     stdout_writer.flush() catch {};
 }
 
-/// The process exit code: a review run reports its verdict, an
-/// unreached verdict being an operational failure; a one-shot run reports one
-/// when it ran a review. Everything else succeeded by getting here.
-fn exitCode(parsed: cli.Options, review_outcome: ?branch_review.Outcome) u8 {
-    if (parsed.review) {
-        const outcome: branch_review.Outcome = review_outcome orelse .operational_failure;
-        return outcome.exitCode();
-    }
-    if (parsed.oneshot) {
-        if (review_outcome) |outcome| return outcome.exitCode();
-    }
-    return 0;
-}
-
 /// `--prune`: deletes every saved session except `keep_id`, when given.
 fn runPrune(
     arena: std.mem.Allocator,
@@ -505,44 +455,6 @@ fn loadPromptFileOrExit(arena: std.mem.Allocator, io: std.Io, source: []const u8
             defer if (e.owned) arena.free(e.message);
             printStartupError(io, source, e.message);
             std.process.exit(1);
-        },
-    }
-}
-
-const StartupReview = union(enum) {
-    /// The review was settled without a model: exit with this code.
-    exit: u8,
-    /// The review has begun and the model runs on this scope.
-    ready: branch_review.Scope,
-};
-
-/// `--review`: settles a branch that cannot be reviewed or has no changes on
-/// the spot, and otherwise begins the review the model will run.
-fn prepareStartupReview(arena: std.mem.Allocator, io: std.Io) !StartupReview {
-    switch (try branch_review.prepare(arena, io)) {
-        .invalid => |failure| {
-            printStandaloneReviewError(io, failure.message);
-            return .{ .exit = 2 };
-        },
-        .operational_failure => |failure| {
-            const saved = branch_review.writeOperationalFailure(arena, io, failure) catch |err| {
-                printStandaloneReviewWriteError(io, err);
-                return .{ .exit = 2 };
-            };
-            printStandaloneReviewResult(io, saved);
-            return .{ .exit = saved.outcome.exitCode() };
-        },
-        .no_changes => |scope| {
-            const saved = branch_review.writeNoChanges(arena, io, scope) catch |err| {
-                printStandaloneReviewWriteError(io, err);
-                return .{ .exit = 2 };
-            };
-            printStandaloneReviewResult(io, saved);
-            return .{ .exit = saved.outcome.exitCode() };
-        },
-        .ready => |scope| {
-            branch_review.begin(scope);
-            return .{ .ready = scope };
         },
     }
 }
@@ -631,28 +543,6 @@ fn openCurrentSession(
         try std.fs.path.join(messages_arena, &.{ dir, "plan.md" }),
         try std.fs.path.join(messages_arena, &.{ dir, "plan.html" }),
     );
-}
-
-fn printStandaloneReviewError(io: std.Io, message: []const u8) void {
-    var buffer: [1024]u8 = undefined;
-    var writer: std.Io.File.Writer = .init(.stderr(), io, &buffer);
-    writer.interface.print("Review could not start: {s}\n", .{message}) catch {};
-    writer.interface.flush() catch {};
-}
-
-fn printStandaloneReviewResult(io: std.Io, saved: branch_review.SavedReport) void {
-    var buffer: [1024]u8 = undefined;
-    var writer: std.Io.File.Writer = .init(.stdout(), io, &buffer);
-    const verdict = if (saved.outcome == .merge_worthy) "YES" else "NO";
-    writer.interface.print("Review report: {s}\nMERGE WORTHY: {s}\n", .{ saved.path, verdict }) catch {};
-    writer.interface.flush() catch {};
-}
-
-fn printStandaloneReviewWriteError(io: std.Io, err: anyerror) void {
-    var buffer: [1024]u8 = undefined;
-    var writer: std.Io.File.Writer = .init(.stderr(), io, &buffer);
-    writer.interface.print("Review report could not be written: {s}\n", .{@errorName(err)}) catch {};
-    writer.interface.flush() catch {};
 }
 
 /// Prints `Failed to load prompt from <source>: <reason>` to stderr and flushes.
@@ -917,17 +807,6 @@ fn buildPlanningToolDefinitions(arena: std.mem.Allocator, no_skills: bool) !std.
     return definitions;
 }
 
-fn buildReviewToolDefinitions(arena: std.mem.Allocator, no_skills: bool) !std.ArrayList(openai.ToolDefinition) {
-    var definitions: std.ArrayList(openai.ToolDefinition) = .empty;
-    errdefer definitions.deinit(arena);
-    for (tools.review_registry) |tool| {
-        if (no_skills and std.mem.eql(u8, tool.name, "load_skill")) continue;
-        const schema = try tool.schema(arena);
-        try definitions.append(arena, .{ .function = schema });
-    }
-    return definitions;
-}
-
 fn buildToolDefinitions(arena: std.mem.Allocator, no_skills: bool) !std.ArrayList(openai.ToolDefinition) {
     var definitions: std.ArrayList(openai.ToolDefinition) = .empty;
     errdefer definitions.deinit(arena);
@@ -1000,18 +879,6 @@ test "formatDuration boundary between ms and s" {
     var buf: [64]u8 = undefined;
     const result = formatDuration(&buf, 999_000_000);
     try std.testing.expectEqualStrings("999 ms", result);
-}
-
-test "exitCode reports a review verdict and treats none as a failure" {
-    try std.testing.expectEqual(@as(u8, 0), exitCode(.{ .review = true }, .merge_worthy));
-    try std.testing.expectEqual(@as(u8, 1), exitCode(.{ .review = true }, .rejected));
-    try std.testing.expectEqual(@as(u8, 2), exitCode(.{ .review = true }, null));
-}
-
-test "exitCode reports a one-shot review verdict and succeeds otherwise" {
-    try std.testing.expectEqual(@as(u8, 1), exitCode(.{ .oneshot = true }, .rejected));
-    try std.testing.expectEqual(@as(u8, 0), exitCode(.{ .oneshot = true }, null));
-    try std.testing.expectEqual(@as(u8, 0), exitCode(.{}, .rejected));
 }
 
 test "formatRestoreHeader includes load time" {

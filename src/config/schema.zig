@@ -50,22 +50,18 @@ pub const PromptOverride = struct {
 pub const PromptsConfig = struct {
     system: PromptOverride = .{},
     planning: PromptOverride = .{},
-    review: PromptOverride = .{},
 
     pub fn clone(self: PromptsConfig, allocator: std.mem.Allocator) std.mem.Allocator.Error!PromptsConfig {
         var system = try self.system.clone(allocator);
         errdefer system.deinit(allocator);
         var planning = try self.planning.clone(allocator);
         errdefer planning.deinit(allocator);
-        var review = try self.review.clone(allocator);
-        errdefer review.deinit(allocator);
-        return .{ .system = system, .planning = planning, .review = review };
+        return .{ .system = system, .planning = planning };
     }
 
     pub fn deinit(self: *PromptsConfig, allocator: std.mem.Allocator) void {
         self.system.deinit(allocator);
         self.planning.deinit(allocator);
-        self.review.deinit(allocator);
     }
 };
 
@@ -308,7 +304,6 @@ pub const Config = struct {
         ) orelse @compileError("unknown prompt name: " ++ name)) {
             .system => .{ self.prompts.system.override, self.prompts.system.prefix, self.prompts.system.suffix },
             .planning => .{ self.prompts.planning.override, self.prompts.planning.prefix, self.prompts.planning.suffix },
-            .review => .{ self.prompts.review.override, self.prompts.review.prefix, self.prompts.review.suffix },
         };
         if (override) |value| return allocator.dupe(u8, value);
         if (prefix.len == 0 and suffix.len == 0) return allocator.dupe(u8, default_prompt);
@@ -369,23 +364,20 @@ test "PromptsConfig clone deep-copies all entries" {
     const original = PromptsConfig{
         .system = .{ .prefix = "sys-pre" },
         .planning = .{ .override = "plan-over" },
-        .review = .{ .suffix = "review-suffix" },
     };
 
     var cloned = try original.clone(allocator);
     defer cloned.deinit(allocator);
     try std.testing.expectEqualStrings("sys-pre", cloned.system.prefix);
     try std.testing.expectEqualStrings("plan-over", cloned.planning.override.?);
-    try std.testing.expectEqualStrings("review-suffix", cloned.review.suffix);
 }
 
-test "PromptsConfig clone releases earlier entries when review cloning fails" {
+test "PromptsConfig clone releases earlier entries when a later clone fails" {
     const original = PromptsConfig{
         .system = .{ .prefix = "a", .suffix = "b", .override = "c" },
         .planning = .{ .prefix = "d", .suffix = "e", .override = "f" },
-        .review = .{ .prefix = "g", .suffix = "h", .override = "i" },
     };
-    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 6 });
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 5 });
     try std.testing.expectError(error.OutOfMemory, original.clone(failing.allocator()));
 }
 

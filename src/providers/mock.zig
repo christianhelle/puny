@@ -3,7 +3,6 @@ const client = @import("client.zig");
 const openai = @import("openai.zig");
 
 const toolCallCount = 10; // Number of tool calls to simulate in mock mode.
-const review_request = "Perform the branch review now and save the final review results.";
 
 /// Mock mode controls the delay between token emissions.
 pub const MockSpeed = enum {
@@ -49,8 +48,6 @@ pub const MockKeyword = enum {
     help,
     /// Ask a multiple choice question with the ask_user tool.
     choice,
-    /// Save a deterministic merge-worthy branch review.
-    review,
     /// Generate a markdown table with realistic data.
     table,
     /// Generate complex markdown with headings, code blocks, lists, blockquotes, etc.
@@ -179,16 +176,6 @@ pub const MockClient = struct {
         }
 
         // Check for tool call keywords
-        if (isKeyword(last_content, .review) and std.mem.eql(u8, last_content, review_request)) {
-            try callback.emit(.{ .tool_call_start = .{ .index = 0, .id = "mock_review_call", .name = "save_review_results" } });
-            try callback.emit(.{ .tool_call_delta = .{
-                .index = 0,
-                .arguments = "{\"analysis_markdown\":\"## Change Summary\\nMock branch changes reviewed.\\n\\n## Quality and Regression Assessment\\nNo degradation or regression found.\\n\\n## Validation Performed\\nMock validation completed.\\n\\n## Findings\\nNo material findings.\",\"conclusion\":\"The mock branch is safe to merge.\",\"evidence_complete\":true,\"merge_worthy\":true}",
-            } });
-            try callback.emit(.{ .finish = "tool_calls" });
-            return;
-        }
-
         if (isKeyword(last_content, .choice)) {
             try callback.emit(.{ .tool_call_start = .{ .index = 0, .id = choice_call_id, .name = "ask_user" } });
             try callback.emit(.{ .tool_call_delta = .{
@@ -361,7 +348,6 @@ fn keywordToString(kw: MockKeyword) []const u8 {
         .edit => "mockedit",
         .help => "help",
         .choice => "choice",
-        .review => "review",
         .table => "table",
         .markdown => "markdown",
         .reasoning => "reasoning",
@@ -388,7 +374,6 @@ fn keywordHelp(kw: MockKeyword) []const u8 {
         .edit => "Calls the `write_file` tool once, to see a file diff",
         .help => "Shows this list",
         .choice => "Asks a multiple-choice question with the `ask_user` tool",
-        .review => "Saves a merge-worthy review (only for the `--review` prompt)",
         .table => "Renders a markdown table",
         .markdown => "Renders complex markdown: headings, code, lists, quotes",
         .reasoning => "Streams reasoning output before the answer (see `--show-thinking`)",
@@ -1243,42 +1228,6 @@ test "chatStreaming emits shell tool calls" {
         else => return error.ExpectedToolCallStart,
     }
     try expectFinish(rec.events.items, "tool_calls");
-}
-
-test "chatStreaming saves a merge-worthy report in review mode" {
-    var mock_client = MockClient.init(std.testing.allocator, std.testing.io);
-    defer mock_client.deinit();
-    var rec = recorder(std.testing.allocator);
-    defer rec.events.deinit(std.testing.allocator);
-
-    const request = openai.ChatRequest{
-        .model = "mock-model",
-        .messages = &.{.{ .user = "Perform the branch review now and save the final review results." }},
-        .tools = &.{},
-    };
-    try mock_client.chatStreaming(request, rec.callback());
-    try std.testing.expectEqual(@as(usize, 1), countTag(rec.events.items, .tool_call_start));
-    switch (rec.events.items[0]) {
-        .tool_call_start => |tc| try std.testing.expectEqualStrings("save_review_results", tc.name),
-        else => return error.ExpectedToolCallStart,
-    }
-    try expectFinish(rec.events.items, "tool_calls");
-}
-
-test "chatStreaming treats ordinary review requests as normal prompts" {
-    var mock_client = MockClient.init(std.testing.allocator, std.testing.io);
-    defer mock_client.deinit();
-    var rec = recorder(std.testing.allocator);
-    defer rec.events.deinit(std.testing.allocator);
-
-    const request = openai.ChatRequest{
-        .model = "mock-model",
-        .messages = &.{.{ .user = "Please review this function." }},
-        .tools = &.{},
-    };
-    try mock_client.chatStreaming(request, rec.callback());
-    try std.testing.expectEqual(@as(usize, 0), countTag(rec.events.items, .tool_call_start));
-    try expectFinish(rec.events.items, "stop");
 }
 
 test "chatStreaming fails on timeout and fail keywords" {

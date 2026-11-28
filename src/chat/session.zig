@@ -25,7 +25,6 @@ const resolver = @import("../providers/resolver.zig");
 const instructions = @import("../agents/instructions.zig");
 const sigint = @import("../core/sigint.zig");
 const skills = @import("../skills/skills.zig");
-const branch_review = @import("../review/review.zig");
 const compact = @import("compact.zig");
 const help = @import("../tui/help.zig");
 const cancel = @import("../core/cancel.zig");
@@ -411,113 +410,10 @@ pub const ChatSession = struct {
                         },
                     }
                 },
-                .begin_review => {
-                    const prepared = try branch_review.prepare(ctx.messages_arena.allocator(), ctx.io);
-                    switch (prepared) {
-                        .invalid => |failure| {
-                            try ctx.stdout_writer.print("\nReview could not start: {s}\n", .{failure.message});
-                            try ctx.stdout_writer.flush();
-                            ctx.review_outcome.* = .operational_failure;
-                            if (ctx.parsed.oneshot) {
-                                finalizeSession(ctx);
-                                return;
-                            }
-                            continue;
-                        },
-                        .operational_failure => |failure| {
-                            const failure_context = try std.fmt.allocPrint(
-                                ctx.messages_arena.allocator(),
-                                "Review preflight failed before an immutable scope could be established: {s}",
-                                .{failure.message},
-                            );
-                            try ctx.messages.append(ctx.messages_arena.allocator(), .{ .system = failure_context });
-                            const saved = branch_review.writeOperationalFailure(ctx.messages_arena.allocator(), ctx.io, failure) catch |err| {
-                                ctx.review_outcome.* = .operational_failure;
-                                printReviewWriteError(ctx.io, err);
-                                if (ctx.parsed.oneshot) {
-                                    finalizeSession(ctx);
-                                    return;
-                                }
-                                continue;
-                            };
-                            ctx.review_outcome.* = saved.outcome;
-                            try printReviewResult(ctx.stdout_writer, saved);
-                            try persistence.saveSessionMeta(ctx);
-                            upsertCurrentSession(ctx);
-                            if (ctx.parsed.oneshot) {
-                                finalizeSession(ctx);
-                                return;
-                            }
-                            continue;
-                        },
-                        .no_changes => |scope| {
-                            const review_context = try branch_review.buildPromptContext(ctx.messages_arena.allocator(), scope);
-                            try ctx.messages.append(ctx.messages_arena.allocator(), .{ .system = review_context });
-                            const saved = branch_review.writeNoChanges(ctx.messages_arena.allocator(), ctx.io, scope) catch |err| {
-                                ctx.review_outcome.* = .operational_failure;
-                                printReviewWriteError(ctx.io, err);
-                                if (ctx.parsed.oneshot) {
-                                    finalizeSession(ctx);
-                                    return;
-                                }
-                                continue;
-                            };
-                            ctx.review_outcome.* = saved.outcome;
-                            try printReviewResult(ctx.stdout_writer, saved);
-                            try persistence.saveSessionMeta(ctx);
-                            upsertCurrentSession(ctx);
-                            if (ctx.parsed.oneshot) {
-                                finalizeSession(ctx);
-                                return;
-                            }
-                            continue;
-                        },
-                        .ready => |scope| {
-                            try enterReviewMode(ctx);
-                            branch_review.begin(scope);
-                            const review_context = try branch_review.buildPromptContext(ctx.messages_arena.allocator(), scope);
-                            try ctx.messages.append(ctx.messages_arena.allocator(), .{ .system = review_context });
-                            try ctx.messages.append(ctx.messages_arena.allocator(), .{ .user = branch_review.request_prompt });
-                            try ctx.stdout_writer.print("\n{s}Reviewing {s} against {s}.{s}\n", .{ ansi.bright, scope.branch, scope.base_ref, ansi.reset });
-                            try ctx.stdout_writer.flush();
-                        },
-                    }
-                },
                 .run_chat_turn => {},
             }
 
-            const turn_result = runChatTurn(ctx) catch |err| {
-                if (!branch_review.isActive()) return err;
-                const reason = try std.fmt.allocPrint(
-                    ctx.messages_arena.allocator(),
-                    "Review execution failed: {s}",
-                    .{@errorName(err)},
-                );
-                const saved = branch_review.failActive(ctx.messages_arena.allocator(), ctx.io, reason) catch |write_err| {
-                    branch_review.reset();
-                    ctx.review_outcome.* = .operational_failure;
-                    printReviewWriteError(ctx.io, write_err);
-                    try persistence.saveMessages(ctx);
-                    try persistence.saveSessionMeta(ctx);
-                    upsertCurrentSession(ctx);
-                    if (ctx.parsed.oneshot) {
-                        finalizeSession(ctx);
-                        return;
-                    }
-                    continue;
-                };
-                branch_review.reset();
-                ctx.review_outcome.* = saved.outcome;
-                try printReviewResult(ctx.stdout_writer, saved);
-                try persistence.saveMessages(ctx);
-                try persistence.saveSessionMeta(ctx);
-                upsertCurrentSession(ctx);
-                if (ctx.parsed.oneshot) {
-                    finalizeSession(ctx);
-                    return;
-                }
-                continue;
-            };
+            const turn_result = try runChatTurn(ctx);
             if (turn_result == .exit) return;
         }
     }
@@ -683,11 +579,11 @@ fn loopFinished(model_done: bool, delivered: usize, model_requests: u32) bool {
     return model_done and delivered == 0;
 }
 
-/// Reviews need an uninterrupted verdict, and a one-shot run has no next
-/// prompt, so typed lines only join an ordinary chat loop. Once the user has
-/// cancelled, they wait for the next prompt.
-fn injectsTyped(oneshot: bool, review_active: bool, cancelled: bool) bool {
-    return !oneshot and !review_active and !cancelled;
+/// A one-shot run has no next prompt to type towards, so typed lines only
+/// join an ordinary chat loop. Once the user has cancelled, they wait for the
+/// next prompt.
+fn injectsTyped(oneshot: bool, cancelled: bool) bool {
+    return !oneshot and !cancelled;
 }
 
 /// Token and credit totals across every model request of one agentic turn,
@@ -762,31 +658,6 @@ fn deliverTypedLines(ctx: *ChatLoopContext) ![]const []const u8 {
         try ctx.history.save(ctx.io);
     }
     return delivered;
-}
-
-/// Saves the verdict of a review this turn ran, or records why it has none.
-fn finishActiveReview(ctx: *ChatLoopContext, report: TurnReport) !void {
-    std.debug.assert(branch_review.isActive());
-    const saved = if (report.cancelled or report.had_error or report.incomplete)
-        try branch_review.failActive(
-            ctx.messages_arena.allocator(),
-            ctx.io,
-            if (report.cancelled)
-                "Review execution was cancelled."
-            else if (report.had_error)
-                "The provider failed before the review completed."
-            else
-                "The review reached its model request limit before completing.",
-        )
-    else
-        try branch_review.finish(
-            ctx.messages_arena.allocator(),
-            ctx.io,
-            "The model returned without saving valid review results.",
-        );
-    branch_review.reset();
-    ctx.review_outcome.* = saved.outcome;
-    try printReviewResult(ctx.stdout_writer, saved);
 }
 
 /// Sends the conversation to the model once, with the thinking indicator
@@ -908,7 +779,6 @@ fn runTurn(ctx: *ChatLoopContext) !TurnReport {
         var delivered: []const []const u8 = &.{};
         if (!at_request_limit and injectsTyped(
             ctx.parsed.oneshot,
-            branch_review.isActive(),
             cancel.isCancelled(),
         )) {
             delivered = try deliverTypedLines(ctx);
@@ -930,7 +800,6 @@ fn runTurn(ctx: *ChatLoopContext) !TurnReport {
         .incomplete = turn_incomplete,
     };
     if (turn_complete and !turn_cancelled and !turn_had_error) try tally.printFooter(ctx);
-    if (branch_review.isActive()) try finishActiveReview(ctx, report);
 
     // A one-shot run ends here, and `finalizeSession` saves exactly the state
     // this turn just produced. Saving first would serialize the whole
@@ -952,22 +821,6 @@ fn runTurn(ctx: *ChatLoopContext) !TurnReport {
 fn runChatTurn(ctx: *ChatLoopContext) !TurnResult {
     const report = try runTurn(ctx);
     return if (report.exited) .exit else .continue_loop;
-}
-
-fn printReviewResult(stdout_writer: *std.Io.Writer, saved: branch_review.SavedReport) !void {
-    const verdict = if (saved.outcome == .merge_worthy) "YES" else "NO";
-    try stdout_writer.print(
-        "\nReview report: {s}\nMERGE WORTHY: {s}\n",
-        .{ saved.path, verdict },
-    );
-    try stdout_writer.flush();
-}
-
-fn printReviewWriteError(io: std.Io, err: anyerror) void {
-    var buffer: [1024]u8 = undefined;
-    var writer: std.Io.File.Writer = .init(.stderr(), io, &buffer);
-    writer.interface.print("Review report could not be written: {s}\n", .{@errorName(err)}) catch {};
-    writer.interface.flush() catch {};
 }
 
 const CompactOutcome = enum { compacted, nothing_to_compact, cancelled, failed };
@@ -1037,10 +890,8 @@ fn compactConversation(
 /// `messages_arena` for the rest of the session. The kept messages are copied
 /// into a fresh arena, and only once every fallible step has succeeded is the
 /// old arena released and the provider rebuilt on the new one, so a failure
-/// leaves the conversation as it was. Skipped while a review is active,
-/// because its scope lives in the same arena.
+/// leaves the conversation as it was.
 fn reclaimCompactedHistory(ctx: *ChatLoopContext) !void {
-    if (branch_review.isActive()) return;
     const api_key = resolver.retainedApiKey(ctx.prov, try resolver.resolveApiKey(ctx.arena, ctx.io, ctx.parsed, ctx.cfg.*, ctx.model_provider.*, resolver.apiKeyEnv(ctx.init.environ_map, ctx.model_provider.*)));
 
     var fresh = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -1127,13 +978,6 @@ pub fn appendBaseContext(
             try messages.append(messages_alloc, .{ .system = labeled });
         }
     }
-}
-
-fn enterReviewMode(ctx: *ChatLoopContext) !void {
-    ctx.mode.* = .review;
-    core_session.setWriteBlocked(true);
-    const review_prompt = try ctx.cfg.resolvePrompt(ctx.messages_arena.allocator(), "review", prompts.review);
-    try ctx.messages.append(ctx.messages_arena.allocator(), .{ .system = review_prompt });
 }
 
 fn printExit(
@@ -1657,16 +1501,15 @@ test "the loop finishes once the turn reaches its model request limit" {
 }
 
 test "typed lines are injected into an ordinary chat loop" {
-    try std.testing.expect(injectsTyped(false, false, false));
+    try std.testing.expect(injectsTyped(false, false));
 }
 
-test "typed lines are held for one-shot runs and reviews" {
-    try std.testing.expect(!injectsTyped(true, false, false));
-    try std.testing.expect(!injectsTyped(false, true, false));
+test "typed lines are held for one-shot runs" {
+    try std.testing.expect(!injectsTyped(true, false));
 }
 
 test "typed lines are held when a cancel is pending" {
-    try std.testing.expect(!injectsTyped(false, false, true));
+    try std.testing.expect(!injectsTyped(false, true));
 }
 
 test "a line typed during a tool call reaches the model on the next request" {

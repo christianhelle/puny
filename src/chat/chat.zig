@@ -478,22 +478,6 @@ test "executeTool enforces mode allowlist" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
 
-    const write_in_review = try executeTool(
-        arena_state.allocator(),
-        std.testing.io,
-        .{ .id = "call_1", .function = .{ .name = "write_file", .arguments = "{\"path\":\"x\",\"content\":\"y\"}" } },
-        .review,
-    );
-    try std.testing.expectEqualStrings("Unknown tool: write_file", write_in_review);
-
-    const prd_in_review = try executeTool(
-        arena_state.allocator(),
-        std.testing.io,
-        .{ .id = "call_1", .function = .{ .name = "save_prd", .arguments = "{\"markdown\":\"m\",\"html\":\"h\"}" } },
-        .review,
-    );
-    try std.testing.expectEqualStrings("Unknown tool: save_prd", prd_in_review);
-
     const prd_in_build = try executeTool(
         arena_state.allocator(),
         std.testing.io,
@@ -501,22 +485,6 @@ test "executeTool enforces mode allowlist" {
         .build,
     );
     try std.testing.expectEqualStrings("Unknown tool: save_prd", prd_in_build);
-
-    const review_tool_in_build = try executeTool(
-        arena_state.allocator(),
-        std.testing.io,
-        .{ .id = "call_1", .function = .{ .name = "save_review_results", .arguments = "{\"analysis_markdown\":\"## Change Summary\\nA\\n\\n## Quality and Regression Assessment\\nB\\n\\n## Validation Performed\\nC\\n\\n## Findings\\nD\",\"conclusion\":\"ok\",\"evidence_complete\":true,\"merge_worthy\":true}" } },
-        .build,
-    );
-    try std.testing.expectEqualStrings("Unknown tool: save_review_results", review_tool_in_build);
-
-    const read_in_review = try executeTool(
-        arena_state.allocator(),
-        std.testing.io,
-        .{ .id = "call_1", .function = .{ .name = "read_file", .arguments = "{\"path\":\"puny-test-chat-missing.txt\"}" } },
-        .review,
-    );
-    try std.testing.expect(std.mem.indexOf(u8, read_in_review, "Tool read_file failed") != null);
 
     const shell_in_planning = try executeTool(
         arena_state.allocator(),

@@ -18,7 +18,7 @@ const WriteFileParams = struct {
 
 fn writeFile(allocator: std.mem.Allocator, io: std.Io, params: WriteFileParams) ![]const u8 {
     if (core_session.isWriteBlocked()) {
-        return "Write blocked: app is in planning or review mode. Exit to build mode with /build or use the mode-specific save tool.";
+        return "Write blocked: app is in planning mode. Exit to build mode with /build or use the mode-specific save tool.";
     }
     _ = allocator;
     try helpers.writeFile(io, params.path, params.content);
@@ -34,7 +34,7 @@ const EditFileParams = struct {
 
 fn editFile(allocator: std.mem.Allocator, io: std.Io, params: EditFileParams) ![]const u8 {
     if (core_session.isWriteBlocked()) {
-        return "Write blocked: app is in planning or review mode. Exit to build mode with /build or use the mode-specific save tool.";
+        return "Write blocked: app is in planning mode. Exit to build mode with /build or use the mode-specific save tool.";
     }
 
     _ = helpers.editFile(allocator, io, params.path, params.old_string, params.new_string, params.replace_all) catch |err| switch (err) {

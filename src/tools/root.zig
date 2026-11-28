@@ -36,9 +36,6 @@ pub fn dispatch(name: []const u8) ?Tool {
     inline for (planning_registry) |tool| {
         if (std.mem.eql(u8, tool.name, name)) return tool;
     }
-    inline for (review_registry) |tool| {
-        if (std.mem.eql(u8, tool.name, name)) return tool;
-    }
     return null;
 }
 
@@ -47,7 +44,6 @@ const shell = @import("shell.zig");
 const search = @import("search.zig");
 const git = @import("git.zig");
 const web = @import("web.zig");
-const review = @import("review.zig");
 const core_session = @import("../core/session.zig");
 const skill_loader = @import("skill_loader.zig");
 const ask_user = @import("ask_user.zig");
@@ -85,26 +81,10 @@ pub const planning_registry = blk: {
     };
 };
 
-pub const review_registry = blk: {
-    @setEvalBranchQuota(10000);
-    break :blk &[_]Tool{
-        filesystem.read_file,
-        filesystem.list_directory,
-        shell.review_execute_shell,
-        search.grep_search,
-        git.git_status,
-        git.git_diff,
-        web.web_fetch,
-        review.save_review_results,
-        skill_loader.load_skill,
-    };
-};
-
 pub fn registryForMode(mode: AgentMode) []const Tool {
     return switch (mode) {
         .build => registry,
         .planning => planning_registry,
-        .review => review_registry,
     };
 }
 
@@ -128,33 +108,6 @@ test "dispatch returns known tools" {
     try std.testing.expect(dispatch("save_prd") != null);
     try std.testing.expect(dispatch("load_skill") != null);
     try std.testing.expect(dispatch("unknown_tool") == null);
-}
-
-test "review registry permits checks and the report tool but not source writes" {
-    var has_shell = false;
-    var has_report = false;
-    var has_write_file = false;
-    var has_edit_file = false;
-    var has_save_prd = false;
-    for (review_registry) |tool| {
-        has_shell = has_shell or std.mem.eql(u8, tool.name, "execute_shell");
-        has_report = has_report or std.mem.eql(u8, tool.name, "save_review_results");
-        has_write_file = has_write_file or std.mem.eql(u8, tool.name, "write_file");
-        has_edit_file = has_edit_file or std.mem.eql(u8, tool.name, "edit_file");
-        has_save_prd = has_save_prd or std.mem.eql(u8, tool.name, "save_prd");
-    }
-    try std.testing.expect(has_shell);
-    try std.testing.expect(has_report);
-    try std.testing.expect(!has_write_file);
-    try std.testing.expect(!has_edit_file);
-    try std.testing.expect(!has_save_prd);
-}
-
-test "review shell is advertised as read-only while build shell is unrestricted" {
-    const review_shell = dispatchForMode("execute_shell", .review).?;
-    const build_shell = dispatchForMode("execute_shell", .build).?;
-    try std.testing.expect(std.mem.indexOf(u8, review_shell.description, "read-only") != null);
-    try std.testing.expect(std.mem.indexOf(u8, build_shell.description, "read-only") == null);
 }
 
 test "defineTool executes the handler with parsed JSON args" {
@@ -203,47 +156,34 @@ test "defineTool execution applies default values for omitted optional fields" {
 }
 
 test "dispatchForMode isolates tool allowlist per mode" {
-    // Build can write, review and planning cannot.
+    // Build can write, planning cannot.
     try std.testing.expect(dispatchForMode("write_file", .build) != null);
-    try std.testing.expect(dispatchForMode("write_file", .review) == null);
     try std.testing.expect(dispatchForMode("write_file", .planning) == null);
 
     // edit_file is a build-only write like write_file.
     try std.testing.expect(dispatchForMode("edit_file", .build) != null);
-    try std.testing.expect(dispatchForMode("edit_file", .review) == null);
     try std.testing.expect(dispatchForMode("edit_file", .planning) == null);
 
     // save_prd only in planning.
     try std.testing.expect(dispatchForMode("save_prd", .planning) != null);
     try std.testing.expect(dispatchForMode("save_prd", .build) == null);
-    try std.testing.expect(dispatchForMode("save_prd", .review) == null);
-
-    // save_review_results only in review.
-    try std.testing.expect(dispatchForMode("save_review_results", .review) != null);
-    try std.testing.expect(dispatchForMode("save_review_results", .build) == null);
-    try std.testing.expect(dispatchForMode("save_review_results", .planning) == null);
 
     // Common read tools available in all modes.
     try std.testing.expect(dispatchForMode("read_file", .build) != null);
     try std.testing.expect(dispatchForMode("read_file", .planning) != null);
-    try std.testing.expect(dispatchForMode("read_file", .review) != null);
 
-    // Shell only in build and review, not planning.
+    // Shell only in build, not planning.
     try std.testing.expect(dispatchForMode("execute_shell", .build) != null);
-    try std.testing.expect(dispatchForMode("execute_shell", .review) != null);
     try std.testing.expect(dispatchForMode("execute_shell", .planning) == null);
 
-    // ask_user needs someone at the terminal, so review never gets it.
+    // ask_user needs someone at the terminal.
     try std.testing.expect(dispatchForMode("ask_user", .planning) != null);
     try std.testing.expect(dispatchForMode("ask_user", .build) != null);
-    try std.testing.expect(dispatchForMode("ask_user", .review) == null);
 
     try std.testing.expect(dispatchForMode("unknown_tool", .build) == null);
-    try std.testing.expect(dispatchForMode("unknown_tool", .review) == null);
 }
 
 test "registryForMode returns the exact allowlist used for schemas and dispatch" {
     try std.testing.expectEqual(registry.len, registryForMode(.build).len);
     try std.testing.expectEqual(planning_registry.len, registryForMode(.planning).len);
-    try std.testing.expectEqual(review_registry.len, registryForMode(.review).len);
 }

@@ -34,7 +34,6 @@ pub const command_completions = [_]Completion{
     .{ .name = "/config", .hint = "", .description = "Reconfigure URL and API key", .takes_arg = false },
     .{ .name = "/plan", .hint = "[task]", .description = "Enter planning mode", .takes_arg = true },
     .{ .name = "/build", .hint = "[task]", .description = "Switch to build mode", .takes_arg = true },
-    .{ .name = "/review", .hint = "", .description = "Review the current branch", .takes_arg = false },
     .{ .name = "/model", .hint = "[id]", .description = "Switch to another model", .takes_arg = true },
     .{ .name = "/provider", .hint = "[id]", .description = "Open the provider picker", .takes_arg = true },
     .{ .name = "/thinking", .hint = "[level]", .description = "Change reasoning effort", .takes_arg = true },
