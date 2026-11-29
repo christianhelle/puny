@@ -517,10 +517,16 @@ puny --url http://192.168.1.42:1234
 ### Local in-process inference (llama.cpp)
 
 The default build does not include llama.cpp. To run GGUF models in-process
-with no server, build llama.cpp first and then puny against it:
+with no server, build llama.cpp first and then puny against it. Fetch the
+commit puny is built and tested against from the
+[christianhelle/llama.cpp](https://github.com/christianhelle/llama.cpp) fork,
+so upstream changes and history rewrites cannot break the build:
 
 ```bash
-git clone --depth 1 --branch v1.1.0 https://github.com/ggml-org/llama.cpp ../llama.cpp
+LLAMA_CPP_COMMIT=171527522610996f5f0acf12334e185156ca8f44   # llama.cpp v1.1.0
+git init ../llama.cpp
+git -C ../llama.cpp fetch --depth 1 https://github.com/christianhelle/llama.cpp "$LLAMA_CPP_COMMIT"
+git -C ../llama.cpp checkout FETCH_HEAD
 scripts/build-llama.sh ../llama.cpp       # or scripts/build-llama.ps1 on Windows
 zig build -Dllama=true -Dllama-src=../llama.cpp -Doptimize=ReleaseFast
 ```
