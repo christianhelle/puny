@@ -164,6 +164,7 @@ test "include providers.openai_shim tests" {
 }
 test "include providers.llama tests" {
     _ = @import("../providers/llama.zig");
+    _ = @import("../providers/llama/models.zig");
 }
 test "include providers.mock tests" {
     _ = @import("../providers/mock.zig");

@@ -1,11 +1,32 @@
 const std = @import("std");
+const build_options = @import("build_options");
 const client = @import("client.zig");
 const openai = @import("openai.zig");
+pub const models = @import("llama/models.zig");
 
 pub const default_models_dir = "~/.cache/puny/models";
 
-/// In-process llama.cpp inference. Stubbed until the llama build is wired up:
-/// every network-free entry point reports `error.LlamaNotBuilt`.
+/// Environment values the llama build reads. The default build never reads
+/// the environment, so this stays empty there.
+fn processEnv() models.Env {
+    if (!build_options.llama) return .{};
+    return .{
+        .home = getenv("HOME") orelse getenv("USERPROFILE"),
+        .hf_hub_cache = getenv("HF_HUB_CACHE"),
+        .hf_home = getenv("HF_HOME"),
+        .ollama_models = getenv("OLLAMA_MODELS"),
+        .ollama_system_dir = if (@import("builtin").os.tag == .linux) "/usr/share/ollama/.ollama/models" else null,
+    };
+}
+
+fn getenv(name: [:0]const u8) ?[]const u8 {
+    if (!build_options.llama) return null;
+    const value = std.c.getenv(name.ptr) orelse return null;
+    return std.mem.span(value);
+}
+
+/// In-process llama.cpp inference. Inference is stubbed until the llama build
+/// is wired up: without `-Dllama=true` every call reports `error.LlamaNotBuilt`.
 pub const Client = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -25,8 +46,11 @@ pub const Client = struct {
     }
 
     pub fn listModels(self: *Client) !client.Owned(client.ModelsList) {
-        _ = self;
-        return error.LlamaNotBuilt;
+        if (!build_options.llama) return error.LlamaNotBuilt;
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const roots = try models.discoverRoots(arena.allocator(), self.io, processEnv(), self.models_dir);
+        return models.listAll(self.allocator, self.io, roots);
     }
 
     pub fn contextLength(self: *Client, model_key: []const u8) client.ContextLookup {
@@ -62,4 +86,11 @@ test "chatStreaming reports LlamaNotBuilt in the default build" {
     var dummy: u8 = 0;
     const callback = openai.StreamCallback{ .context = &dummy, .vtable = &.{ .event = Sink.event, .reset = null } };
     try std.testing.expectError(error.LlamaNotBuilt, c.chatStreaming(request, callback));
+}
+
+test "listModels reports LlamaNotBuilt in the default build" {
+    if (build_options.llama) return error.SkipZigTest;
+    var c = Client.init(std.testing.allocator, std.testing.io, default_models_dir);
+    defer c.deinit();
+    try std.testing.expectError(error.LlamaNotBuilt, c.listModels());
 }
