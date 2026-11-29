@@ -8,12 +8,15 @@ pub const ProviderOption = struct {
     display_name: []const u8,
 };
 
-pub fn buildProviderItems(arena: std.mem.Allocator, providers: []const ProviderOption) !std.ArrayList(list_picker.Item) {
+/// Picker items for `providers`. Mock is never offered, and llama.cpp only
+/// when this build links it.
+pub fn buildProviderItems(arena: std.mem.Allocator, providers: []const ProviderOption, llama_built: bool) !std.ArrayList(list_picker.Item) {
     var items: std.ArrayList(list_picker.Item) = .empty;
     errdefer items.deinit(arena);
 
     for (providers) |p| {
         if (p.id == .mock) continue;
+        if (p.id == .llama and !llama_built) continue;
         try items.append(arena, .{
             .value = try arena.dupe(u8, @tagName(p.id)),
             .label = try arena.dupe(u8, p.display_name),
@@ -30,7 +33,7 @@ pub fn selectProviderInteractive(
 ) !?ModelProvider {
     _ = init;
     const default_providers = comptime getDefaultProviders();
-    var items = try buildProviderItems(arena, &default_providers);
+    var items = try buildProviderItems(arena, &default_providers, @import("build_options").llama);
     defer items.deinit(arena);
 
     const picked = try list_picker.selectFromList(arena, io, "Select a provider (Use arrow keys to navigate, Enter to select, 'q' to quit):", items.items) orelse return null;
@@ -77,7 +80,7 @@ test "buildProviderItems creates list picker items" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const providers = comptime getDefaultProviders();
-    var items = try buildProviderItems(arena, &providers);
+    var items = try buildProviderItems(arena, &providers, true);
     defer items.deinit(arena);
 
     // Mock is deliberately excluded from the interactive provider list: the
@@ -97,5 +100,19 @@ test "buildProviderItems creates list picker items" {
     try std.testing.expectEqualStrings("llama.cpp", items.items[7].label);
     for (items.items) |item| {
         try std.testing.expect(!std.mem.eql(u8, item.value, "mock"));
+    }
+}
+
+test "buildProviderItems hides llama.cpp when the build does not link it" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const providers = comptime getDefaultProviders();
+    var items = try buildProviderItems(arena, &providers, false);
+    defer items.deinit(arena);
+
+    try std.testing.expectEqual(@as(usize, 7), items.items.len);
+    for (items.items) |item| {
+        try std.testing.expect(!std.mem.eql(u8, item.value, "llama"));
     }
 }
