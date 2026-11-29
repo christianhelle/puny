@@ -9,6 +9,7 @@ const opencode_go = @import("opencode_go.zig");
 const copilot = @import("copilot.zig");
 const unsloth = @import("unsloth.zig");
 const ollama_cloud = @import("ollama_cloud.zig");
+const llama = @import("llama.zig");
 
 const ModelProvider = provider.ModelProvider;
 
@@ -45,7 +46,7 @@ pub fn resolveApiKey(
 
     if (api_key_env) |key| return key;
 
-    if (effective_provider == .mock) return "";
+    if (effective_provider == .mock or effective_provider == .llama) return "";
     return cfg.providerEntryConst(effective_provider).apiKey orelse "";
 }
 
@@ -90,6 +91,7 @@ pub fn defaultProviderUrl(selectedProvider: provider.ModelProvider) []const u8 {
     if (selectedProvider == .unsloth) return config.default_unsloth_url;
     if (selectedProvider == .ollama) return config.default_ollama_url;
     if (selectedProvider == .ollama_cloud) return ollama_cloud.default_base_url;
+    if (selectedProvider == .llama) return llama.default_models_dir;
     if (selectedProvider == .mock) return "-";
     return config.default_lm_studio_url;
 }
@@ -127,7 +129,7 @@ fn applyApiKeyEnvNames(prov_client: *provider.Provider, selected_provider: Model
         .lmstudio, .opencode, .opencode_go, .ollama, .ollama_cloud => |*c| c.api_key_env_names = names,
         .copilot => |*c| c.inner.api_key_env_names = names,
         .unsloth => |*c| c.inner.api_key_env_names = names,
-        .mock => {},
+        .mock, .llama => {},
     }
 }
 
@@ -175,6 +177,9 @@ fn createClient(
             var c = http_client.Client.init(arena, io, api_key);
             c.withBaseUrl(url);
             return .{ .ollama_cloud = c };
+        },
+        .llama => {
+            return .{ .llama = llama.Client.init(arena, io, url) };
         },
         .mock => {
             return .{ .mock = mock.MockClient.init(arena, io) };
@@ -418,6 +423,7 @@ test "defaultProviderUrl returns provider-specific defaults" {
     try std.testing.expectEqualStrings(opencode_zen.default_base_url, defaultProviderUrl(.opencode_zen));
     try std.testing.expectEqualStrings(opencode_go.default_base_url, defaultProviderUrl(.opencode_go));
     try std.testing.expectEqualStrings(copilot.default_base_url, defaultProviderUrl(.copilot));
+    try std.testing.expectEqualStrings(llama.default_models_dir, defaultProviderUrl(.llama));
     try std.testing.expectEqualStrings("-", defaultProviderUrl(.mock));
 }
 
@@ -440,6 +446,13 @@ test "resolveApiKey returns empty for the mock provider" {
     cfg.providerEntry(.lmstudio).apiKey = "config-key";
     const parsed = cli.Options{};
     const key = try resolveApiKey(std.testing.allocator, undefined, parsed, cfg, .mock, null);
+    try std.testing.expectEqualStrings("", key);
+}
+
+test "resolveApiKey returns empty for the llama provider" {
+    var cfg = config.Config{};
+    cfg.providerEntry(.lmstudio).apiKey = "config-key";
+    const key = try resolveApiKey(std.testing.allocator, undefined, cli.Options{}, cfg, .llama, null);
     try std.testing.expectEqualStrings("", key);
 }
 
@@ -556,6 +569,16 @@ test "createProvider tells each client which key variables its provider uses" {
         defer prov.deinit();
         try std.testing.expectEqualStrings("PUNY_API_KEY/GITHUB_COPILOT_OAUTH_TOKEN", prov.copilot.inner.api_key_env_names);
     }
+}
+
+test "createProvider builds the llama provider over the models dir" {
+    const allocator = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    var prov = createProvider(false, .llama, "/models", "", arena_state.allocator(), std.testing.io, "");
+    defer prov.deinit();
+    try std.testing.expectEqual(std.meta.activeTag(prov), std.meta.Tag(provider.Provider).llama);
+    try std.testing.expectEqualStrings("/models", prov.llama.models_dir);
 }
 
 test "ensureCopilotAuth no-ops for non-copilot providers" {

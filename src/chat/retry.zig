@@ -79,6 +79,11 @@ fn printChatFailure(prov: anytype, allocator: std.mem.Allocator, writer: *std.Io
         try writer.writeAll("\nChat failed: ");
     }
 
+    if (err == error.LlamaNotBuilt) {
+        try writer.writeAll("puny was built without llama.cpp support; rebuild with -Dllama=true\n");
+        return;
+    }
+
     if (err == error.ResponseError) {
         if (lastHttpFailure(prov)) |failure| {
             const message = try formatHttpFailure(allocator, failure);

@@ -4,10 +4,12 @@ pub fn build(b: *std.Build) !void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const docker = b.option(bool, "docker", "Build for Docker container") orelse false;
+    const llama_enabled = b.option(bool, "llama", "Link llama.cpp for in-process inference (native only)") orelse false;
 
     const build_options = createBuildInfoOptions(b);
     build_options.addOption(bool, "docker", docker);
     build_options.addOption(bool, "slow_tests", false);
+    build_options.addOption(bool, "llama", llama_enabled);
 
     const exe = addPunyExecutable(b, "puny", target, optimize, build_options);
 
@@ -138,6 +140,7 @@ pub fn build(b: *std.Build) !void {
     const slow_build_options = createBuildInfoOptions(b);
     slow_build_options.addOption(bool, "docker", docker);
     slow_build_options.addOption(bool, "slow_tests", true);
+    slow_build_options.addOption(bool, "llama", llama_enabled);
 
     const slow_tests_root = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),

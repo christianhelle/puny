@@ -14,6 +14,7 @@ const openai_shim = @import("openai_shim.zig");
 const responses = @import("responses.zig");
 const ollama = @import("ollama.zig");
 const ollama_cloud = @import("ollama_cloud.zig");
+const llama = @import("llama.zig");
 const models_dev = @import("models_dev.zig");
 const pricing = @import("pricing.zig");
 const cancel = @import("../core/cancel.zig");
@@ -26,6 +27,7 @@ pub const ModelProvider = enum {
     unsloth,
     ollama,
     ollama_cloud,
+    llama,
     mock,
 };
 
@@ -47,6 +49,7 @@ pub fn getProviderDisplayName(selected_provider: ModelProvider) []const u8 {
         .unsloth => "Unsloth",
         .ollama => "Ollama",
         .ollama_cloud => "Ollama Cloud",
+        .llama => "llama.cpp",
         .mock => "Mock",
     };
 }
@@ -62,6 +65,7 @@ pub const Provider = union(enum) {
     unsloth: unsloth.Client,
     ollama: client.Client,
     ollama_cloud: client.Client,
+    llama: llama.Client,
     mock: mock.MockClient,
 
     pub fn deinit(self: *Provider) void {
@@ -76,7 +80,7 @@ pub const Provider = union(enum) {
             .opencode, .opencode_go, .ollama, .ollama_cloud => |*c| c,
             .copilot => |*c| &c.inner,
             .unsloth => |*c| &c.inner,
-            .mock => null,
+            .mock, .llama => null,
         };
         const c = http_client_ptr orelse return self.listModelsInner();
 
@@ -102,6 +106,7 @@ pub const Provider = union(enum) {
         switch (self.*) {
             .ollama => |*c| return ollama.psContextLength(c, model_key),
             .ollama_cloud => |*c| return .from(ollama_cloud.showContextLength(c, model_key)),
+            .llama => |*c| return c.contextLength(model_key),
             .opencode, .opencode_go => |*c| return .from(models_dev.fetchContextLength(
                 c.allocator,
                 c.io,
@@ -149,6 +154,7 @@ pub const Provider = union(enum) {
                 var owned = try copilot.listModels(c);
                 break :blk try copilot.toSharedModels(&owned);
             },
+            .llama => |*c| c.listModels(),
             .mock => |*c| blk: {
                 var owned = try c.listModels();
                 break :blk try mock.MockClient.toSharedModels(&owned);
@@ -177,6 +183,7 @@ pub const Provider = union(enum) {
             .unsloth => |*c| chatStreamingUnslothCaptured(c, request, callback),
             .ollama, .ollama_cloud => |*c| chatStreamingCaptured(c, request, callback, chatStreamingOpenAi),
             .mock => |*c| c.chatStreaming(request, callback),
+            .llama => |*c| c.chatStreaming(request, callback),
         };
     }
 
@@ -188,7 +195,7 @@ pub const Provider = union(enum) {
             .copilot => |*c| c.inner.lastHttpFailure(),
             .unsloth => |*c| c.inner.lastHttpFailure(),
             .ollama, .ollama_cloud => |*c| c.lastHttpFailure(),
-            .mock => null,
+            .mock, .llama => null,
         };
     }
 
@@ -206,6 +213,7 @@ pub const Provider = union(enum) {
             .copilot => |*c| c.setConfig(config),
             .unsloth => |*c| c.setConfig(config),
             .mock => |*c| c.setConfig(config),
+            .llama => |*c| c.setConfig(config),
         }
     }
 };
@@ -318,6 +326,7 @@ test "getProviderDisplayName maps known providers" {
     try std.testing.expectEqualStrings("Unsloth", getProviderDisplayName(.unsloth));
     try std.testing.expectEqualStrings("Ollama", getProviderDisplayName(.ollama));
     try std.testing.expectEqualStrings("Ollama Cloud", getProviderDisplayName(.ollama_cloud));
+    try std.testing.expectEqualStrings("llama.cpp", getProviderDisplayName(.llama));
     try std.testing.expectEqualStrings("Mock", getProviderDisplayName(.mock));
 }
 
@@ -331,6 +340,7 @@ test "parseModelProvider accepts canonical names and legacy aliases" {
     try std.testing.expectEqual(.unsloth, parseModelProvider("unsloth").?);
     try std.testing.expectEqual(.ollama, parseModelProvider("ollama").?);
     try std.testing.expectEqual(.ollama_cloud, parseModelProvider("ollama_cloud").?);
+    try std.testing.expectEqual(.llama, parseModelProvider("llama").?);
     try std.testing.expect(parseModelProvider("mock") == null);
     try std.testing.expect(parseModelProvider("unknown") == null);
 }

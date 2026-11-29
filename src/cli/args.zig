@@ -167,7 +167,7 @@ pub fn parseArgs(io: std.Io, environ_map: *const std.process.Environ.Map, args: 
     validate(opts) catch |err| switch (err) {
         error.InvalidProvider => fatal(
             io,
-            "Invalid provider '{s}'. Expected one of: lmstudio, opencode_zen, opencode_go, copilot, unsloth, ollama, ollama_cloud.\n\n",
+            "Invalid provider '{s}'. Expected one of: lmstudio, opencode_zen, opencode_go, copilot, unsloth, ollama, ollama_cloud, llama.\n\n",
             .{opts.provider.?},
         ),
         error.ConflictingPrompts => fatal(io, "Cannot use both --prompt and --prompt-file\n\n", .{}),
@@ -250,7 +250,7 @@ pub fn writeHelp(writer: *std.Io.Writer) !void {
         \\Usage: puny [options]
         \\
         \\Options:
-        \\      --provider <name>        Provider: lmstudio, opencode_zen, opencode_go, copilot, unsloth, ollama, or ollama_cloud (CLI/env/config precedence)
+        \\      --provider <name>        Provider: lmstudio, opencode_zen, opencode_go, copilot, unsloth, ollama, ollama_cloud, or llama (CLI/env/config precedence)
         \\  -u, --url <url>              LM Studio, Unsloth or Ollama endpoint URL (CLI > env > config > default)
         \\  -k, --api-key <key>          Provider API token (CLI > file > env > config; session only)
         \\      --api-key-file <path>    Read API token from file (below --api-key in precedence)
