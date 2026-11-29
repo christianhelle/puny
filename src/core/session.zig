@@ -652,8 +652,8 @@ test "readSessionMetaJson parses a valid meta file" {
     try std.testing.expectEqualStrings("hello", meta.first_prompt.?);
 }
 
-test "readSessionMetaJson restores an explicit review mode" {
-    const path = "puny-test-meta-review.json";
+test "readSessionMetaJson maps a retired review mode to build" {
+    const path = "puny-test-meta-retired.json";
     const cwd = std.Io.Dir.cwd();
     defer cwd.deleteFile(std.testing.io, path) catch {};
     {
@@ -664,7 +664,8 @@ test "readSessionMetaJson restores an explicit review mode" {
 
     const meta = try readSessionMetaJson(std.testing.io, std.testing.allocator, path);
     defer if (meta.first_prompt) |p| std.testing.allocator.free(p);
-    try std.testing.expectEqual(.review, meta.mode);
+    try std.testing.expectEqual(.build, meta.mode);
+    try std.testing.expect(!meta.planning_mode);
     try std.testing.expectEqualStrings("check it", meta.first_prompt.?);
 }
 

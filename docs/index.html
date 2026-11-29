@@ -94,12 +94,6 @@
               <span class="output">&nbsp;&nbsp;</span><span class="output green">/build [task]</span><span class="output">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; Switch to build mode</span>
             </div>
             <div class="terminal-line">
-              <span class="output">&nbsp;&nbsp;</span><span class="output green">/review</span><span class="output">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; Review the current branch</span>
-            </div>
-            <div class="terminal-line">
-              <span class="output">&nbsp;&nbsp;</span><span class="output green">/orchestrate [task]</span><span class="output"> Implement, review, and fix until merge worthy</span>
-            </div>
-            <div class="terminal-line">
               <span class="output">&nbsp;&nbsp;</span><span class="output green">/model [id]</span><span class="output">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; Switch to another model</span>
             </div>
             <div class="terminal-line">
@@ -382,26 +376,6 @@
           <div class="install-code">
             <code>puny --model model-id --prompt-file spec.md --oneshot</code>
           </div>
-        </div>
-        <div class="install-card">
-          <h3>Orchestrate: implement → review → fix loop</h3>
-          <p>Run the autonomous loop in a single process: implement the task, commit anything left in the worktree, review the branch against <code>origin/main</code>, and feed <code>review-results.md</code> back for fixes until <code>MERGE WORTHY: YES</code> (exit 0) or the iteration budget runs out. Every phase starts from a fresh conversation and hands off through artifacts, so the loop stays inside a small model's context window. Run it on a feature branch with <code>origin/main</code> available. Use <code>/orchestrate --plan "task"</code> inside a chat session to run the interactive planning interview first — the loop starts by itself once the model saves the PRD, reading it straight from the session folder.</p>
-          <div class="install-code">
-            <code>puny --orchestrate --prompt "Add CSV export"</code>
-          </div>
-          <div class="install-code">
-            <code>puny --orchestrate --prompt-file spec.md --max-iterations 3</code>
-          </div>
-          <div class="install-code">
-            <code>/orchestrate Add CSV export</code>
-          </div>
-          <div class="install-code">
-            <code>/orchestrate --plan Add CSV export</code>
-          </div>
-          <div class="install-code">
-            <code>/orchestrate</code>
-          </div>
-          <p>Exit codes mirror <code>puny --review</code>: <code>0</code> merge worthy, <code>1</code> still rejected after the iteration budget, <code>2</code> operational failure. The model is told to commit as it works in small one-line commits with no prefixes and no trailers; whatever it leaves behind is swept into one backstop commit before the review runs, so a review never passes judgement on a partial diff. Override the instructions with the <code>prompts.orchestrate</code> entry in <code>config.json</code>.</p>
         </div>
       </div>
     </div>

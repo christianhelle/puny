@@ -1,6 +1,6 @@
 //! Aggregates the fast test modules run under zig build test.
 //! Kept out of the root module so main.zig stays focused on
-//! production entry-point and orchestration logic.
+//! production entry-point and dispatch logic.
 test "include core session tests" {
     _ = @import("../core/session.zig");
 }
@@ -26,10 +26,6 @@ test "include core.browser tests" {
     _ = @import("../core/browser.zig");
 }
 
-test "include review module tests" {
-    _ = @import("../review/review.zig");
-}
-
 test "include sessions module tests" {
     _ = @import("../sessions/sessions.zig");
     _ = @import("../sessions/index.zig");
@@ -50,7 +46,6 @@ test "include chat.conversation_edit tests" {
 }
 test "include chat.persistence tests" {
     _ = @import("../chat/persistence.zig");
-    _ = @import("../chat/orchestrate.zig");
 }
 test "include chat.attachments tests" {
     _ = @import("../chat/attachments.zig");

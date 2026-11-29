@@ -16,8 +16,6 @@ and stays out of your way.
 - **Interactive model picker**: choose the model to load when Puny starts.
 - **Multi-turn chat**: keeps the conversation history across messages.
 - **Session management**: each run, `/new`, or `/reset` creates a new UUID-identified session, with the conversation automatically saved after every turn and PRDs saved to the session folder. Sessions can be resumed with `/resume` or `--session`.
-- **Branch review mode**: review committed branch changes against the latest `origin/main` and produce an automation-ready merge-worthiness report.
-- **Orchestrate loop**: `/orchestrate` and `--orchestrate` run implement → review → fix until the branch is merge worthy, each phase from a fresh context.
 - **Crash reports**: a run that fails writes a small markdown report to the config
   directory; the next interactive start offers to file it as a GitHub issue.
 - **Tool calling**: the LLM can use built-in tools to work with your project.
@@ -392,8 +390,8 @@ then Puny prints `Queued: <text>` and sends it to the model at the next tool bou
 or when the model finishes. Queued lines are plain text, so
 slash commands only work at the prompt. If you cancel a turn with `Esc` `Esc` or it
 fails, queued lines are not sent and appear in the next prompt for editing, along
-with anything you had not finished typing. During `/review`, `/orchestrate` and
-`--oneshot` runs, typed lines wait for the next prompt instead.
+with anything you had not finished typing. During `--oneshot` runs, typed lines
+wait for the next prompt instead.
 
 On POSIX terminals whose erase key is `Ctrl+H`, `Ctrl+Backspace` sends the same byte as `Backspace` and deletes a single character. Use `Alt+Backspace` or `Ctrl+W` there instead.
 
@@ -448,7 +446,7 @@ found at the repository root in this order:
 
 Only one file is loaded. Use it for project-specific build commands,
 conventions, and constraints that should apply to every request. Puny restores
-these instructions after `/new`, `/reset`, and between orchestrate phases.
+these instructions after `/new` and `/reset`.
 
 ### One-shot prompt
 
@@ -468,111 +466,6 @@ puny --model model-id --prompt "List all source files" --oneshot
 
 On a fresh installation, run `puny` once to complete the setup wizard before
 using one-shot mode in a non-interactive job.
-
-### Review a branch
-
-Run one autonomous review of the current branch and exit:
-
-```bash
-puny --review
-```
-
-Puny fetches `origin/main`, fixes the review scope to
-`merge-base(origin/main, HEAD)..HEAD`, reviews committed changes, and writes
-`review-results.md` in the repository root. Staged, modified, and untracked
-work is reported separately and does not affect the branch verdict. Existing
-build, test, and lint checks run in the current worktree, so their generated
-artifacts are allowed, but review mode does not expose generic file writing.
-
-The report always includes review scope, change summary, quality and regression
-assessment, validation performed, findings, and a binary conclusion:
-`MERGE WORTHY: YES` or `MERGE WORTHY: NO`. Incomplete evidence forces `NO`.
-A branch with no committed changes also receives `NO`.
-
-| Exit code | Meaning                                                                        |
-| --------- | ------------------------------------------------------------------------------ |
-| `0`       | Review completed and the branch is merge worthy                                |
-| `1`       | Review completed and the branch is not merge worthy                            |
-| `2`       | Retryable operational failure; a `NO` fallback report is written when possible |
-
-Review mode rejects `main`, detached HEAD, and directories outside a Git
-repository. Invoking it on `main` exits with code `2` without writing a report.
-For a single autonomous review pass use `puny --review` directly. To loop
-`implement → review → fix` until merge worthy, use `/orchestrate` or
-`--orchestrate` (see below).
-
-### Orchestrate an implement → review → fix loop
-
-`/orchestrate` and `--orchestrate` run the autonomous flow
-`[plan] → implement → (while review != merge worthy) → fix findings` in a single
-process, and exit with the same code `puny --review` would.
-
-```text
-[plan (interactive, /orchestrate --plan only)]
-  → implement (build mode, the model commits as it works)
-    → commit anything left in the worktree (excluding generated files)
-    → review (0 = merge worthy, 1 = rejected, 2 = operational failure)
-    → on 0: done; on 1: feed review-results.md back for fixes and loop
-```
-
-Every phase starts from a **fresh conversation** and hands off through
-artifacts — the saved PRD into implement, commits into review, and
-`review-results.md` back into fix. Nothing accumulates across phases, so the
-loop stays inside the context window of a small local model.
-
-```bash
-# Implement, then loop until merge worthy (default 5 iterations)
-puny --orchestrate --prompt "Add CSV export to the report command"
-
-# From a spec file, capped at 3 iterations
-puny --orchestrate --prompt-file spec.md --max-iterations 3
-```
-
-Inside a chat session:
-
-```text
-/orchestrate Add CSV export to the report command
-/orchestrate --iterations 3 Add CSV export
-/orchestrate --plan Add CSV export     # plan interactively first, then run
-/orchestrate                           # implement the PRD this session saved
-```
-
-`/orchestrate --plan` runs the normal interactive planning interview. The loop
-starts by itself the moment the model calls `save_prd`, reading the PRD straight
-from the session folder — nothing is copied into your repository. Bare
-`/orchestrate` does the same for a plan the session already has.
-
-The headless `--orchestrate` flag never plans: it needs `--prompt` or
-`--prompt-file` and goes straight to implementing.
-
-**Commits.** The review only sees committed changes, so the model is told to
-commit as it works: one logical change per commit, one-line plain-English
-imperative messages, no Conventional Commits prefixes, no trailers, no
-co-author, never pushing or amending. Anything it leaves behind is swept into a
-single backstop commit before the review runs, so a review never passes
-judgement on a partial diff. `review-results.md`, `puny_http.log`, and
-`puny_chat.log` are never committed. Override the instructions with the
-`prompts.orchestrate` entry in `config.json`.
-
-Preconditions: run from a repository on a feature branch (not `main`, not
-detached HEAD). The branch needs `origin/main` available so the review can
-compute `merge-base(origin/main, HEAD)..HEAD`.
-
-| Flag                            | Meaning                                                                                          |
-| ------------------------------- | ------------------------------------------------------------------------------------------------ |
-| `--orchestrate`                 | Run the loop headlessly and exit with the review's code (requires `--prompt` or `--prompt-file`) |
-| `--max-iterations <n>`          | Maximum review iterations; a fix runs between reviews, not after the last one (default `5`)      |
-| `/orchestrate [task]`           | Run the loop in a chat session; with no task, implement the session's `plan.md`                  |
-| `/orchestrate --plan <task>`    | Plan interactively first, then start the loop when the PRD is saved                              |
-| `/orchestrate --iterations <n>` | Per-run iteration cap (alias `--max-iterations`)                                                 |
-
-Exit codes mirror `puny --review`: `0` merge worthy, `1` still not merge worthy
-after the iteration budget, `2` operational failure (missing repo, detached
-HEAD, on `main`, fetch failure, a failed commit, or an interrupted run).
-
-Press `Ctrl+C` to stop a run. Work already committed stays committed; anything
-still in the worktree is left for you. Interrupts are noticed between phases —
-use double-`Esc` to cancel a turn already in flight.
 
 ### Prompt from a file or URL
 
@@ -961,9 +854,6 @@ Tools execute **automatically without confirmation**. This includes file writes 
 | `--prompt-file <file-or-url>`   | Read first prompt from a file or URL (10 MiB limit)                                                                                                                         |
 | `--system-prompt <text>`       | Override the system prompt for this session (overrides `prompts.system` in `config.json`)                                                                                   |
 | `-1`, `--oneshot`, `--one-shot` | Exit after processing the prompt (requires `--prompt` or `--prompt-file`)                                                                                                   |
-| `--review`                      | Review the current branch against the latest `origin/main`, write `review-results.md`, and exit                                                                             |
-| `--orchestrate`                 | Implement, review, and fix the current branch until merge worthy, then exit (requires `--prompt` or `--prompt-file`)                                                        |
-| `--max-iterations <n>`          | Maximum review iterations for `--orchestrate`; a fix runs between reviews, not after the last one (default `5`)                                                             |
 | `--max-context <tokens>`        | Context window budget; the conversation is compacted near it (overrides `max_context_tokens` in config, which overrides the model's reported window)                        |
 | `--context-tier <tier>`         | `default` or `long`: budget the larger, pricier long-context window of GitHub Copilot models priced in tiers (overrides `context_tier` in config)                         |
 | `-M`, `--mock`                  | Use mock provider (no backend required)                                                                                                                                     |
@@ -1009,8 +899,6 @@ While in a chat session:
 - `/config` — reconfigure provider, URL, and API key mid-session; changing the provider rebuilds the connection and re-opens the model picker
 - `/plan [task]` — enter planning mode (optionally with a task description); the resulting PRD is saved to the session folder as `plan.md`
 - `/build [task]` — switch to build mode (optionally with a task description)
-- `/review` — review committed changes against the latest `origin/main`; remain in read-only review mode afterward
-- `/orchestrate [task]` — run the implement to review to fix loop until the branch is merge worthy; `--plan <task>` plans interactively first, `--iterations <n>` caps the rounds, and a bare `/orchestrate` implements the PRD this session saved
 - `/model [id]` — switch to another model; shows the model picker if no ID is given
 - `/provider` — open the provider picker, then choose a model for the new provider
 - `/thinking [level]` — change the reasoning effort of the current model; shows the effort picker if no level is given (valid levels: `default`, `none`, `low`, `medium`, `high`, `xhigh`, `max`)
@@ -1095,14 +983,7 @@ which opens a picker like the provider, model, and reasoning effort pickers.
 Use the arrow keys and Enter to pick an answer (the model's recommendation is
 marked), choose "Other" to type your own, or press `q`/Esc to dismiss the
 picker and reply in the chat prompt instead. `ask_user` is also available in
-build mode, but not in review mode.
-
-#### Review mode
-
-Run `/review` inside a chat to perform the same branch review as `--review`
-without exiting Puny. After the report is written, the session remains in
-read-only review mode for follow-up questions. Use `/build` to allow source
-changes again or `/plan` to enter planning mode.
+build mode.
 
 ### Crash reports
 
@@ -1130,7 +1011,7 @@ the platform and build mode, and the session id, provider and model. It never
 contains prompts, conversation content, file paths, command-line values, or
 credentials. The five most recent reports are kept; older ones are pruned.
 
-You are never asked during a `--oneshot`, `--review`, `--orchestrate`, `--mock`
+You are never asked during a `--oneshot`, `--mock`
 or `--prompt` run, or when stdin is not a terminal, so automation is never
 blocked by the question.
 

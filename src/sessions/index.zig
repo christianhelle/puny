@@ -881,7 +881,7 @@ test "upsertSessionInfo adds a new entry and reads it back" {
         .id = "sess-1",
         .has_prd = true,
         .has_conversation = true,
-        .mode = .review,
+        .mode = .planning,
         .planning_mode = false,
         .first_prompt = "hello",
         .last_modified = 100,
@@ -900,7 +900,7 @@ test "upsertSessionInfo adds a new entry and reads it back" {
     try std.testing.expectEqualStrings("sess-1", sessions[0].id);
     try std.testing.expect(sessions[0].has_prd);
     try std.testing.expect(sessions[0].has_conversation);
-    try std.testing.expectEqual(.review, sessions[0].mode);
+    try std.testing.expectEqual(.planning, sessions[0].mode);
     try std.testing.expect(!sessions[0].planning_mode);
     try std.testing.expectEqualStrings("hello", sessions[0].first_prompt.?);
     try std.testing.expectEqual(@as(u64, 100), sessions[0].last_modified);

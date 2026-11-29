@@ -221,8 +221,6 @@ pub fn write(
 /// appropriate. Defaults describe a plain interactive session.
 pub const Session = struct {
     oneshot: bool = false,
-    review: bool = false,
-    orchestrate: bool = false,
     mock: bool = false,
     /// A prompt was supplied on the command line, so the run has work queued
     /// before the user ever reaches the input line.
@@ -234,7 +232,7 @@ pub const Session = struct {
 /// Whether this run should offer to submit pending crash reports. Automated
 /// runs are never interrupted by the question.
 pub fn shouldPrompt(session: Session) bool {
-    if (session.oneshot or session.review or session.orchestrate) return false;
+    if (session.oneshot) return false;
     if (session.mock or session.prefilled_prompt) return false;
     return session.terminal;
 }
@@ -830,8 +828,6 @@ test "record captures the failure as a pending report" {
 test "shouldPrompt only asks in a plain interactive session" {
     try std.testing.expect(shouldPrompt(.{}));
     try std.testing.expect(!shouldPrompt(.{ .oneshot = true }));
-    try std.testing.expect(!shouldPrompt(.{ .review = true }));
-    try std.testing.expect(!shouldPrompt(.{ .orchestrate = true }));
     try std.testing.expect(!shouldPrompt(.{ .mock = true }));
     try std.testing.expect(!shouldPrompt(.{ .prefilled_prompt = true }));
     try std.testing.expect(!shouldPrompt(.{ .terminal = false }));

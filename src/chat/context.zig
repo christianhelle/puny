@@ -7,7 +7,6 @@ const provider = @import("../providers/provider.zig");
 const openai = @import("../providers/openai.zig");
 const core_session = @import("../core/session.zig");
 const AgentMode = @import("../core/mode.zig").AgentMode;
-const review = @import("../review/review.zig");
 const stats = @import("stats.zig");
 const compact = @import("compact.zig");
 const pricing = @import("pricing.zig");
@@ -43,10 +42,8 @@ pub const ChatLoopContext = struct {
     reasoning_effort: *?openai.ReasoningEffort,
     full_tool_definitions: *std.ArrayList(openai.ToolDefinition),
     planning_tool_definitions: *std.ArrayList(openai.ToolDefinition),
-    review_tool_definitions: *std.ArrayList(openai.ToolDefinition),
     messages: *std.ArrayList(openai.Message),
     mode: *AgentMode,
-    review_outcome: *?review.Outcome,
     restore_incomplete: bool = false,
     session: *core_session.Session,
     session_stats: *stats.SessionStats,
@@ -65,7 +62,6 @@ pub const ChatLoopContext = struct {
         return switch (self.mode.*) {
             .build => self.full_tool_definitions.items,
             .planning => self.planning_tool_definitions.items,
-            .review => self.review_tool_definitions.items,
         };
     }
 };

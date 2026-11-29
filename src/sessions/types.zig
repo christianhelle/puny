@@ -37,7 +37,7 @@ test "dupeSessionInfo copies id and first_prompt into the arena" {
         .id = "abc",
         .has_prd = true,
         .has_conversation = false,
-        .mode = .review,
+        .mode = .planning,
         .planning_mode = true,
         .first_prompt = "hello",
         .last_modified = 42,
@@ -53,7 +53,7 @@ test "dupeSessionInfo copies id and first_prompt into the arena" {
     try std.testing.expectEqualStrings("hello", copy.first_prompt.?);
     try std.testing.expect(copy.has_prd);
     try std.testing.expect(!copy.has_conversation);
-    try std.testing.expectEqual(.review, copy.mode);
+    try std.testing.expectEqual(.planning, copy.mode);
     try std.testing.expect(copy.planning_mode);
     try std.testing.expectEqual(@as(u64, 42), copy.last_modified);
 }
