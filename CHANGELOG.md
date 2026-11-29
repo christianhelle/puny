@@ -2,10 +2,8 @@
 
 ## [Unreleased Changes]
 
-### Merged Pull Requests
-- Improve startup time ([#253](https://github.com/christianhelle/puny/pull/253)) ([@christianhelle](https://github.com/christianhelle/))
-
 ### Features
+- Improve startup time ([#253](https://github.com/christianhelle/puny/pull/253)) ([@christianhelle](https://github.com/christianhelle/))
 - Remove the /review and /orchestrate commands ([#252](https://github.com/christianhelle/puny/pull/252)) ([@christianhelle](https://github.com/christianhelle/))
 - Drop unwind tables from size-optimized builds ([#251](https://github.com/christianhelle/puny/pull/251)) ([@christianhelle](https://github.com/christianhelle/))
 
