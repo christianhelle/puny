@@ -390,19 +390,24 @@ fn linkLlama(b: *std.Build, module: *std.Build.Module, cfg: LlamaBuild) void {
     });
 
     // Link order matters for static archives: users before providers.
+    // llama.cpp drops the `lib` prefix from its ggml archives only on Windows.
+    const is_windows = module.resolved_target.?.result.os.tag == .windows;
+    const ggml_prefix = if (is_windows) "" else "lib";
     const libs = [_][]const u8{
         "common/libllama-common.a",
         "common/libllama-common-base.a",
         "vendor/cpp-httplib/libcpp-httplib.a",
         "src/libllama.a",
-        "ggml/src/ggml.a",
-        "ggml/src/ggml-cpu.a",
-        "ggml/src/ggml-base.a",
+        b.fmt("ggml/src/{s}ggml.a", .{ggml_prefix}),
+        b.fmt("ggml/src/{s}ggml-cpu.a", .{ggml_prefix}),
+        b.fmt("ggml/src/{s}ggml-base.a", .{ggml_prefix}),
         "vendor/hash/libvendor-hash.a",
     };
     for (libs) |lib| {
         module.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ build_dir, lib }) });
     }
-    module.linkSystemLibrary("ws2_32", .{});
-    module.linkSystemLibrary("advapi32", .{});
+    if (is_windows) {
+        module.linkSystemLibrary("ws2_32", .{});
+        module.linkSystemLibrary("advapi32", .{});
+    }
 }
