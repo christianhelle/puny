@@ -401,7 +401,6 @@ fn linkLlama(b: *std.Build, module: *std.Build.Module, cfg: LlamaBuild) void {
         b.fmt("ggml/src/{s}ggml.a", .{ggml_prefix}),
         b.fmt("ggml/src/{s}ggml-cpu.a", .{ggml_prefix}),
         b.fmt("ggml/src/{s}ggml-base.a", .{ggml_prefix}),
-        "vendor/hash/libvendor-hash.a",
     };
     for (libs) |lib| {
         module.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ build_dir, lib }) });
