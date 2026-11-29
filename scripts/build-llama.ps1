@@ -24,7 +24,8 @@ cmake -S $Src -B $Build -G Ninja `
     -DBUILD_SHARED_LIBS=OFF `
     -DLLAMA_BUILD_COMMON=ON -DLLAMA_BUILD_TESTS=OFF `
     -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_TOOLS=OFF `
-    -DLLAMA_OPENSSL=OFF -DGGML_NATIVE=ON
+    -DLLAMA_OPENSSL=OFF -DGGML_NATIVE=ON `
+    -DGGML_OPENMP=OFF -DGGML_METAL=OFF -DGGML_BLAS=OFF -DGGML_ACCELERATE=OFF
 if ($LASTEXITCODE -ne 0) { throw "cmake configure failed" }
 
 # Build only the libraries puny links. The app target does not build with zig cc.
