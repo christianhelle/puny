@@ -65,12 +65,12 @@ pub fn main(init: std.process.Init) !u8 {
 }
 
 fn run(init: std.process.Init) !u8 {
+    const startup_time = std.Io.Clock.Timestamp.now(init.io, .awake);
     vt.enableAnsi();
     vt.enableUtf8();
     const arena: std.mem.Allocator = init.arena.allocator();
     var messages_arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     const messages_arena = messages_arena_state.allocator();
-    const startup_time = std.Io.Clock.Timestamp.now(init.io, .awake);
 
     upgrade.cleanupOldBackup(arena, init.io);
 
@@ -218,7 +218,6 @@ fn run(init: std.process.Init) !u8 {
     var current_session = try openCurrentSession(
         arena,
         messages_arena,
-        init.io,
         base_dir,
         restore_target,
         session_id,
@@ -522,7 +521,6 @@ fn findRestoreTarget(
 fn openCurrentSession(
     arena: std.mem.Allocator,
     messages_arena: std.mem.Allocator,
-    io: std.Io,
     base_dir: []const u8,
     restore_target: ?sessions.SessionInfo,
     session_id: []const u8,
@@ -531,7 +529,6 @@ fn openCurrentSession(
         arena,
         base_dir,
         session_id,
-        io,
     );
     std.debug.assert(std.mem.eql(u8, restored.id, session_id));
     const dir = try std.fs.path.join(messages_arena, &.{ base_dir, "sessions", restored.id });

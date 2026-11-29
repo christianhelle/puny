@@ -9,7 +9,11 @@ pub const LatestRelease = release.LatestRelease;
 pub const latestTagFromRelease = release.latestTagFromRelease;
 pub const latestReleaseVersion = release.latestReleaseVersion;
 
+/// Only Windows needs this: a running exe cannot be deleted there, so the old
+/// binary survives the upgrade and is removed on a later launch. On POSIX the
+/// upgrade deletes the `.old` file right after the rename.
 pub fn cleanupOldBackup(allocator: std.mem.Allocator, io: std.Io) void {
+    if (comptime @import("builtin").os.tag != .windows) return;
     const exe_path = std.process.executablePathAlloc(io, allocator) catch return;
     defer allocator.free(exe_path);
     const old_path = std.fmt.allocPrint(allocator, "{s}.old", .{exe_path}) catch return;
