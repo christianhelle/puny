@@ -1993,3 +1993,14 @@ test "Provider.chatStreaming sends the full session id header on the Anthropic t
     try std.testing.expectEqualStrings("/v1/messages", ctx.getRequestPath());
     try std.testing.expectEqualStrings("363313fc-7071-4450-bcc2-bd3eaaf93886", ctx.getSessionHeader());
 }
+
+test "Provider routes llama through its in-process client" {
+    if (@import("build_options").llama) return error.SkipZigTest;
+    var prov = Provider{ .llama = llama.Client.init(std.testing.allocator, std.testing.io, llama.default_models_dir) };
+    defer prov.deinit();
+    prov.setConfig(.{});
+    try std.testing.expectError(error.LlamaNotBuilt, prov.listModels());
+    try std.testing.expectEqual(ContextLookup.not_loaded, prov.contextLength("local:x.gguf", .default));
+    try std.testing.expect(prov.lastHttpFailure() == null);
+    try std.testing.expect(try prov.modelPricing(std.testing.allocator, "local:x.gguf") == null);
+}
