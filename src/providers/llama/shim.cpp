@@ -45,6 +45,26 @@ bool ends_with_any(const std::string &text, const std::vector<std::string> &stop
     return false;
 }
 
+// Many chat templates accept a single system message, at the front. Puny can
+// send several, so fold them into one, as LM Studio does.
+std::vector<common_chat_msg> merge_system_messages(const std::vector<common_chat_msg> &msgs) {
+    common_chat_msg system;
+    system.role = "system";
+    bool has_system = false;
+    std::vector<common_chat_msg> out;
+    for (const auto &msg : msgs) {
+        if (msg.role != "system") {
+            out.push_back(msg);
+            continue;
+        }
+        if (has_system) system.content += "\n\n";
+        system.content += msg.content;
+        has_system = true;
+    }
+    if (has_system) out.insert(out.begin(), system);
+    return out;
+}
+
 // Forwards one diff to the callback. Returns true when the callback asks to stop.
 bool emit(pl_event_fn cb, void *ctx, const common_chat_msg_diff &diff) {
     if (!diff.reasoning_content_delta.empty() &&
@@ -141,7 +161,7 @@ extern "C" int pl_chat(pl_model *m, const char *request_json, size_t len, double
         const common_json request = common_json::parse(std::string(request_json, len));
 
         common_chat_templates_inputs inputs;
-        inputs.messages = common_chat_msgs_parse_oaicompat(request.at("messages"));
+        inputs.messages = merge_system_messages(common_chat_msgs_parse_oaicompat(request.at("messages")));
         if (request.contains("tools") && request.at("tools").size() > 0) {
             inputs.tools = common_chat_tools_parse_oaicompat(request.at("tools"));
         }
