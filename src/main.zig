@@ -65,12 +65,12 @@ pub fn main(init: std.process.Init) !u8 {
 }
 
 fn run(init: std.process.Init) !u8 {
+    const startup_time = std.Io.Clock.Timestamp.now(init.io, .awake);
     vt.enableAnsi();
     vt.enableUtf8();
     const arena: std.mem.Allocator = init.arena.allocator();
     var messages_arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     const messages_arena = messages_arena_state.allocator();
-    const startup_time = std.Io.Clock.Timestamp.now(init.io, .awake);
 
     upgrade.cleanupOldBackup(arena, init.io);
 
