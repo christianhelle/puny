@@ -8,6 +8,9 @@ const shim = if (build_options.llama) @import("llama/shim.zig") else @import("ll
 
 pub const default_models_dir = "~/.cache/puny/models";
 
+/// What to tell someone who picks llama.cpp in a build that does not link it.
+pub const not_built_hint = "puny was built without llama.cpp support; rebuild with -Dllama=true";
+
 /// Context window the model is loaded with, unless PUNY_LLAMA_CTX says otherwise.
 pub const default_n_ctx: u32 = 16384;
 

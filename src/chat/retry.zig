@@ -80,7 +80,7 @@ fn printChatFailure(prov: anytype, allocator: std.mem.Allocator, writer: *std.Io
     }
 
     if (err == error.LlamaNotBuilt) {
-        try writer.writeAll("puny was built without llama.cpp support; rebuild with -Dllama=true\n");
+        try writer.print("{s}\n", .{@import("../providers/llama.zig").not_built_hint});
         return;
     }
 

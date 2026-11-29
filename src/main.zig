@@ -660,6 +660,21 @@ fn printProviderUnreachable(io: std.Io, selected_provider: ModelProvider, url: [
     stderr_writer.flush() catch {};
 }
 
+/// Explains a model selection failure the user can act on.
+fn printSelectFailure(io: std.Io, err: anyerror, selected_provider: ModelProvider, url: []const u8) void {
+    switch (err) {
+        error.ProviderUnreachable => printProviderUnreachable(io, selected_provider, url),
+        error.LlamaNotBuilt => {
+            var stderr_buffer: [256]u8 = undefined;
+            var stderr_file_writer: std.Io.File.Writer = .init(.stderr(), io, &stderr_buffer);
+            const stderr_writer = &stderr_file_writer.interface;
+            stderr_writer.print("{s}\n", .{@import("providers/llama.zig").not_built_hint}) catch {};
+            stderr_writer.flush() catch {};
+        },
+        else => {},
+    }
+}
+
 fn initializeProviderAndModel(
     arena: std.mem.Allocator,
     provider_arena: std.mem.Allocator,
@@ -723,7 +738,7 @@ fn initializeProviderAndModel(
         init.environ_map,
         random,
     ) catch |err| {
-        if (err == error.ProviderUnreachable) printProviderUnreachable(io, selected_provider.*, provider_url.*);
+        printSelectFailure(io, err, selected_provider.*, provider_url.*);
         return err;
     }) orelse blk: {
         if (configured_model) |model_id| {
@@ -744,7 +759,7 @@ fn initializeProviderAndModel(
             init.environ_map,
             random,
         ) catch |err| {
-            if (err == error.ProviderUnreachable) printProviderUnreachable(io, selected_provider.*, provider_url.*);
+            printSelectFailure(io, err, selected_provider.*, provider_url.*);
             return err;
         }) orelse {
             try stdout_writer.print("No model selected.\n", .{});
