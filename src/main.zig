@@ -218,7 +218,6 @@ fn run(init: std.process.Init) !u8 {
     var current_session = try openCurrentSession(
         arena,
         messages_arena,
-        init.io,
         base_dir,
         restore_target,
         session_id,
@@ -522,7 +521,6 @@ fn findRestoreTarget(
 fn openCurrentSession(
     arena: std.mem.Allocator,
     messages_arena: std.mem.Allocator,
-    io: std.Io,
     base_dir: []const u8,
     restore_target: ?sessions.SessionInfo,
     session_id: []const u8,
@@ -531,7 +529,6 @@ fn openCurrentSession(
         arena,
         base_dir,
         session_id,
-        io,
     );
     std.debug.assert(std.mem.eql(u8, restored.id, session_id));
     const dir = try std.fs.path.join(messages_arena, &.{ base_dir, "sessions", restored.id });

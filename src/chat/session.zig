@@ -146,7 +146,7 @@ pub const ChatSession = struct {
                     core_session.setWriteBlocked(false);
                     try installBaseContext(ctx);
 
-                    ctx.session.* = try core_session.Session.init(ctx.arena, ctx.session.base, ctx.random, ctx.io);
+                    ctx.session.* = try core_session.Session.init(ctx.arena, ctx.session.base, ctx.random);
                     resolver.applySessionId(ctx.prov, ctx.session.id);
 
                     ctx.session_stats.deinit();

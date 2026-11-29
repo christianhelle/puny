@@ -59,6 +59,11 @@ pub const save_prd_tool = Tool{
         pub fn exec(allocator: std.mem.Allocator, io: std.Io, args: std.json.Value) ![]const u8 {
             const markdown = args.object.get("markdown") orelse return error.MissingMarkdown;
             const html = args.object.get("html") orelse return error.MissingHtml;
+            // The session directory may not exist yet (it is created lazily),
+            // and both plan files live in the same one.
+            if (std.fs.path.dirname(prd_path_global)) |plan_dir| {
+                if (plan_dir.len > 0) try std.Io.Dir.cwd().createDirPath(io, plan_dir);
+            }
             var md_file = try std.Io.Dir.cwd().createFile(io, prd_path_global, .{});
             defer md_file.close(io);
             try md_file.writeStreamingAll(io, markdown.string);
@@ -94,21 +99,22 @@ pub const Session = struct {
     prd_path: []const u8,
     html_path: []const u8,
 
-    pub fn init(arena: std.mem.Allocator, base_dir: []const u8, random: std.Random, io: std.Io) !Session {
-        return initOwnedId(arena, base_dir, try generateUuid(random, arena), io);
+    /// Paths only: the session directory is created by the first save that
+    /// writes into it, so a session that never saves leaves nothing on disk.
+    pub fn init(arena: std.mem.Allocator, base_dir: []const u8, random: std.Random) !Session {
+        return initOwnedId(arena, base_dir, try generateUuid(random, arena));
     }
 
     /// Creates a session for an id generated up front, so callers that need the
     /// id before the session directory exists can reuse the same one.
-    pub fn initWithId(arena: std.mem.Allocator, base_dir: []const u8, session_id: []const u8, io: std.Io) !Session {
-        return initOwnedId(arena, base_dir, try arena.dupe(u8, session_id), io);
+    pub fn initWithId(arena: std.mem.Allocator, base_dir: []const u8, session_id: []const u8) !Session {
+        return initOwnedId(arena, base_dir, try arena.dupe(u8, session_id));
     }
 
-    fn initOwnedId(arena: std.mem.Allocator, base_dir: []const u8, id: []const u8, io: std.Io) !Session {
+    fn initOwnedId(arena: std.mem.Allocator, base_dir: []const u8, id: []const u8) !Session {
         const dir = try std.fs.path.join(arena, &.{ base_dir, "sessions", id });
         const prd_path = try std.fs.path.join(arena, &.{ dir, "plan.md" });
         const html_path = try std.fs.path.join(arena, &.{ dir, "plan.html" });
-        try createSessionDir(io, dir);
         setSessionPaths(prd_path, html_path);
         return .{
             .id = id,
@@ -278,7 +284,7 @@ fn cleanupTestDir(io: std.Io, path: []const u8) void {
     std.Io.Dir.cwd().deleteTree(io, path) catch {};
 }
 
-test "Session.init creates directory with correct paths" {
+test "Session.init sets plan paths without creating the directory" {
     var random_source: std.Random.IoSource = .{ .io = std.testing.io };
     const random = random_source.interface();
 
@@ -288,7 +294,7 @@ test "Session.init creates directory with correct paths" {
         std.testing.allocator.free(test_dir);
     }
 
-    const session = try Session.init(std.testing.allocator, test_dir, random, std.testing.io);
+    const session = try Session.init(std.testing.allocator, test_dir, random);
     defer {
         std.testing.allocator.free(session.id);
         std.testing.allocator.free(session.base);
@@ -301,9 +307,7 @@ test "Session.init creates directory with correct paths" {
     try std.testing.expect(std.mem.endsWith(u8, session.dir, session.id));
     try std.testing.expect(std.mem.endsWith(u8, session.prd_path, "plan.md"));
     try std.testing.expect(std.mem.endsWith(u8, session.html_path, "plan.html"));
-
-    var session_dir = try std.Io.Dir.cwd().openDir(std.testing.io, session.dir, .{});
-    session_dir.close(std.testing.io);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().openDir(std.testing.io, session.dir, .{}));
 }
 
 test "fromDir sets global session paths and does not create a directory" {
@@ -547,6 +551,32 @@ test "save_prd_tool writes the plan files and reports their paths" {
     try std.testing.expectEqualStrings("<h1>Plan</h1>", html_content);
 }
 
+test "save_prd_tool creates the session directory when it does not exist yet" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fs.path.join(std.testing.allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path, "sessions", "not-yet-created" });
+    defer std.testing.allocator.free(dir);
+    const prd = try std.fs.path.join(std.testing.allocator, &.{ dir, "plan.md" });
+    defer std.testing.allocator.free(prd);
+    const html = try std.fs.path.join(std.testing.allocator, &.{ dir, "plan.html" });
+    defer std.testing.allocator.free(html);
+    setSessionPaths(prd, html);
+    defer setSessionPaths("", "");
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const args = try std.json.parseFromSliceLeaky(std.json.Value, arena_state.allocator(), "{\"markdown\":\"# Plan\\n\",\"html\":\"<h1>Plan</h1>\"}", .{});
+
+    _ = try save_prd_tool.execute(arena_state.allocator(), std.testing.io, args);
+
+    const md_content = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, prd, std.testing.allocator, std.Io.Limit.limited(1 << 20));
+    defer std.testing.allocator.free(md_content);
+    try std.testing.expectEqualStrings("# Plan\n", md_content);
+    const html_content = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, html, std.testing.allocator, std.Io.Limit.limited(1 << 20));
+    defer std.testing.allocator.free(html_content);
+    try std.testing.expectEqualStrings("<h1>Plan</h1>", html_content);
+}
+
 var captured_prd_html: [std.fs.max_path_bytes]u8 = undefined;
 var captured_prd_html_len: usize = 0;
 
@@ -740,14 +770,14 @@ test "hasFile detects file existence" {
     try std.testing.expect(hasFile(std.testing.io, path));
 }
 
-test "initWithId creates the directory for a caller-supplied session id" {
+test "initWithId sets plan paths without creating the directory" {
     const test_dir = try testBaseDir(std.testing.allocator, std.testing.io);
     defer {
         cleanupTestDir(std.testing.io, test_dir);
         std.testing.allocator.free(test_dir);
     }
 
-    const session = try Session.initWithId(std.testing.allocator, test_dir, "9f1c2b3a-0000-4000-8000-000000000000", std.testing.io);
+    const session = try Session.initWithId(std.testing.allocator, test_dir, "9f1c2b3a-0000-4000-8000-000000000000");
     defer {
         std.testing.allocator.free(session.id);
         std.testing.allocator.free(session.base);
@@ -758,7 +788,5 @@ test "initWithId creates the directory for a caller-supplied session id" {
 
     try std.testing.expectEqualStrings("9f1c2b3a-0000-4000-8000-000000000000", session.id);
     try std.testing.expect(std.mem.endsWith(u8, session.dir, session.id));
-
-    var session_dir = try std.Io.Dir.cwd().openDir(std.testing.io, session.dir, .{});
-    session_dir.close(std.testing.io);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().openDir(std.testing.io, session.dir, .{}));
 }
