@@ -17,7 +17,13 @@ enum pl_kind {
     PL_REASONING = 1,
     PL_TOOL_START = 2,
     PL_TOOL_DELTA = 3,
+    /* Carries no data: asks the callback whether to stop, during long prompt
+     * decoding when nothing else is emitted. */
+    PL_POLL = 4,
 };
+
+/* Return non-zero to abort. */
+typedef int (*pl_stop_fn)(void *ctx);
 
 /* Return non-zero to stop generation. */
 typedef int (*pl_event_fn)(void *ctx, int kind, int index,
@@ -33,7 +39,10 @@ typedef struct {
     int had_tool_calls;
 } pl_usage;
 
-pl_model *pl_load(const char *path, int n_ctx, int n_gpu_layers, char *err, size_t err_len);
+/* `should_stop` may be NULL. When it returns non-zero the load is aborted and
+ * NULL is returned. */
+pl_model *pl_load(const char *path, int n_ctx, int n_gpu_layers,
+                  pl_stop_fn should_stop, void *stop_ctx, char *err, size_t err_len);
 void pl_free(pl_model *m);
 int pl_n_ctx(const pl_model *m);
 /* Returns 0 on success, non-zero with `err` filled on failure. */

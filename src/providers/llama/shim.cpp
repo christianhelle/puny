@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cstring>
 #include <exception>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -93,9 +94,21 @@ bool emit(pl_event_fn cb, void *ctx, const common_chat_msg_diff &diff) {
     return false;
 }
 
+struct stop_check {
+    pl_stop_fn fn;
+    void *ctx;
+};
+
+// llama.cpp keeps loading while this returns true.
+bool keep_loading(float, void *user_data) {
+    const auto *stop = static_cast<const stop_check *>(user_data);
+    return stop->fn == nullptr || stop->fn(stop->ctx) == 0;
+}
+
 } // namespace
 
-extern "C" pl_model *pl_load(const char *path, int n_ctx, int n_gpu_layers, char *err, size_t err_len) {
+extern "C" pl_model *pl_load(const char *path, int n_ctx, int n_gpu_layers,
+                             pl_stop_fn should_stop, void *stop_ctx, char *err, size_t err_len) {
     try {
         if (!backend_ready) {
             llama_log_set(noop_log, nullptr);
@@ -103,30 +116,34 @@ extern "C" pl_model *pl_load(const char *path, int n_ctx, int n_gpu_layers, char
             backend_ready = true;
         }
 
+        stop_check stop{should_stop, stop_ctx};
         llama_model_params mparams = llama_model_default_params();
         mparams.n_gpu_layers = n_gpu_layers;
-        llama_model *model = llama_model_load_from_file(path, mparams);
-        if (model == nullptr) {
-            set_error(err, err_len, "failed to load model");
+        mparams.progress_callback = keep_loading;
+        mparams.progress_callback_user_data = &stop;
+        // Owned here until every step succeeds, so a throw cannot leak them.
+        std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+            llama_model_load_from_file(path, mparams), llama_model_free);
+        if (!model) {
+            set_error(err, err_len, keep_loading(0, &stop) ? "failed to load model" : "model load cancelled");
             return nullptr;
         }
 
         llama_context_params cparams = llama_context_default_params();
         cparams.n_ctx = static_cast<uint32_t>(n_ctx);
         cparams.n_batch = 512;
-        llama_context *ctx = llama_init_from_model(model, cparams);
-        if (ctx == nullptr) {
-            llama_model_free(model);
+        std::unique_ptr<llama_context, decltype(&llama_free)> ctx(llama_init_from_model(model.get(), cparams), llama_free);
+        if (!ctx) {
             set_error(err, err_len, "failed to create llama context");
             return nullptr;
         }
 
-        auto *m = new pl_model();
-        m->model = model;
-        m->ctx = ctx;
-        m->n_ctx = static_cast<int>(llama_n_ctx(ctx));
-        m->tmpls = common_chat_templates_init(model, "");
-        return m;
+        auto m = std::make_unique<pl_model>();
+        m->tmpls = common_chat_templates_init(model.get(), "");
+        m->n_ctx = static_cast<int>(llama_n_ctx(ctx.get()));
+        m->model = model.release();
+        m->ctx = ctx.release();
+        return m.release();
     } catch (const std::exception &e) {
         set_error(err, err_len, e.what());
         return nullptr;
@@ -188,21 +205,37 @@ extern "C" int pl_chat(pl_model *m, const char *request_json, size_t len, double
         }
         if (n_keep == tokens.size()) n_keep--; // at least one token must be decoded to get logits
 
-        llama_memory_seq_rm(llama_get_memory(m->ctx), 0, static_cast<llama_pos>(n_keep), -1);
+        llama_memory_t mem = llama_get_memory(m->ctx);
+        if (!llama_memory_seq_rm(mem, 0, static_cast<llama_pos>(n_keep), -1)) {
+            // Some memory types (recurrent models) cannot drop a suffix: start over.
+            llama_memory_seq_rm(mem, 0, -1, -1);
+            n_keep = 0;
+        }
         m->cached.resize(n_keep);
 
         const size_t n_batch = 512;
         for (size_t i = n_keep; i < tokens.size(); i += n_batch) {
-            const int n = static_cast<int>(std::min(n_batch, tokens.size() - i));
-            llama_batch batch = llama_batch_get_one(const_cast<llama_token *>(tokens.data() + i), n);
+            // Prompt decoding emits nothing, so ask about cancellation here.
+            if (cb(ctx, PL_POLL, 0, nullptr, 0, nullptr, 0, nullptr, 0) != 0) {
+                if (usage != nullptr) {
+                    usage->prompt_tokens = static_cast<int64_t>(tokens.size());
+                    usage->cached_tokens = static_cast<int64_t>(n_keep);
+                    usage->stopped_by_callback = 1;
+                }
+                return 0;
+            }
+            const size_t n = std::min(n_batch, tokens.size() - i);
+            llama_batch batch = llama_batch_get_one(const_cast<llama_token *>(tokens.data() + i), static_cast<int>(n));
             if (llama_decode(m->ctx, batch) != 0) {
                 m->cached.clear();
-                llama_memory_seq_rm(llama_get_memory(m->ctx), 0, -1, -1);
+                llama_memory_seq_rm(mem, 0, -1, -1);
                 set_error(err, err_len, "llama_decode failed while reading the prompt");
                 return 1;
             }
+            // Only decoded tokens count as cached, so a cancel keeps a valid prefix.
+            m->cached.insert(m->cached.end(), tokens.begin() + static_cast<std::ptrdiff_t>(i),
+                             tokens.begin() + static_cast<std::ptrdiff_t>(i + n));
         }
-        m->cached.insert(m->cached.end(), tokens.begin() + static_cast<long>(n_keep), tokens.end());
 
         common_params_sampling sampling;
         sampling.temp = temperature >= 0 ? static_cast<float>(temperature) : 0.7f;

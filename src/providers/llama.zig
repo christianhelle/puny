@@ -20,6 +20,8 @@ pub const EventKind = enum(c_int) {
     reasoning = 1,
     tool_start = 2,
     tool_delta = 3,
+    /// Asks whether to stop; carries no event.
+    poll = 4,
     _,
 };
 
@@ -31,7 +33,7 @@ pub fn mapEvent(kind: EventKind, index: usize, id: []const u8, name: []const u8,
         .reasoning => .{ .reasoning = text },
         .tool_start => .{ .tool_call_start = .{ .index = index, .id = id, .name = name } },
         .tool_delta => .{ .tool_call_delta = .{ .index = index, .arguments = text } },
-        _ => null,
+        .poll, _ => null,
     };
 }
 
@@ -77,9 +79,14 @@ fn ensureLoaded(path: []const u8) !*shim.Model {
     const path_z = try std.heap.page_allocator.allocSentinel(u8, path.len, 0);
     @memcpy(path_z, path);
     errdefer std.heap.page_allocator.free(path_z);
-    const model = try shim.load(path_z, contextSize(), n_gpu_layers);
+    const model = try shim.load(path_z, contextSize(), n_gpu_layers, stopRequested, null);
     loaded = .{ .model = model, .path = path_z };
     return model;
+}
+
+/// Tells the engine to abort a model load once the user cancels.
+fn stopRequested(_: ?*anyopaque) callconv(.c) c_int {
+    return @intFromBool(cancel.isCancelled());
 }
 
 /// Resolves a model id to its GGUF path, with every root found from the
@@ -174,7 +181,11 @@ pub const Client = struct {
         const a = arena.allocator();
 
         const path = try resolveModelPath(a, self.io, self.models_dir, request.model);
-        const model = try ensureLoaded(path);
+        if (cancel.isCancelled()) return error.Canceled;
+        const model = ensureLoaded(path) catch |err| {
+            if (cancel.isCancelled()) return error.Canceled;
+            return err;
+        };
         const payload = try openai.requestPayload(a, request);
         const temperature: f64 = request.temperature orelse -1;
 
@@ -212,6 +223,10 @@ test "mapEvent maps each shim kind to its stream event" {
 
 test "mapEvent drops kinds it does not know" {
     try std.testing.expect(mapEvent(@fromBackingInt(@intCast(99)), 0, "", "", "x") == null);
+}
+
+test "mapEvent drops cancellation polls" {
+    try std.testing.expect(mapEvent(.poll, 0, "", "", "") == null);
 }
 
 test "contextLength asks again later when no model is loaded" {

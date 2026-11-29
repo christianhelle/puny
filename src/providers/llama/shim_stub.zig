@@ -30,10 +30,15 @@ pub const EventFn = *const fn (
     text_len: usize,
 ) callconv(.c) c_int;
 
-pub fn load(path: [:0]const u8, n_ctx: u32, n_gpu_layers: i32) error{LlamaNotBuilt}!*Model {
+/// Mirrors `pl_stop_fn`. Return non-zero to abort.
+pub const StopFn = *const fn (ctx: ?*anyopaque) callconv(.c) c_int;
+
+pub fn load(path: [:0]const u8, n_ctx: u32, n_gpu_layers: i32, should_stop: ?StopFn, stop_ctx: ?*anyopaque) error{LlamaNotBuilt}!*Model {
     _ = path;
     _ = n_ctx;
     _ = n_gpu_layers;
+    _ = should_stop;
+    _ = stop_ctx;
     return error.LlamaNotBuilt;
 }
 

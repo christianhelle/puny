@@ -20,6 +20,7 @@ pub const kind_content: c_int = 0;
 pub const kind_reasoning: c_int = 1;
 pub const kind_tool_start: c_int = 2;
 pub const kind_tool_delta: c_int = 3;
+pub const kind_poll: c_int = 4;
 
 /// Mirrors `pl_event_fn`. Return non-zero to stop generation.
 pub const EventFn = *const fn (
@@ -34,7 +35,18 @@ pub const EventFn = *const fn (
     text_len: usize,
 ) callconv(.c) c_int;
 
-extern fn pl_load(path: [*:0]const u8, n_ctx: c_int, n_gpu_layers: c_int, err: [*]u8, err_len: usize) ?*Model;
+/// Mirrors `pl_stop_fn`. Return non-zero to abort.
+pub const StopFn = *const fn (ctx: ?*anyopaque) callconv(.c) c_int;
+
+extern fn pl_load(
+    path: [*:0]const u8,
+    n_ctx: c_int,
+    n_gpu_layers: c_int,
+    should_stop: ?StopFn,
+    stop_ctx: ?*anyopaque,
+    err: [*]u8,
+    err_len: usize,
+) ?*Model;
 extern fn pl_free(model: *Model) void;
 extern fn pl_n_ctx(model: *const Model) c_int;
 extern fn pl_chat(
@@ -53,10 +65,11 @@ fn errorText(buf: []const u8) []const u8 {
     return std.mem.sliceTo(buf, 0);
 }
 
-/// Loads a GGUF file. The model is owned by the caller until `free`.
-pub fn load(path: [:0]const u8, n_ctx: u32, n_gpu_layers: i32) error{LlamaLoadFailed}!*Model {
+/// Loads a GGUF file. The model is owned by the caller until `free`. The load
+/// stops early when `should_stop` returns non-zero.
+pub fn load(path: [:0]const u8, n_ctx: u32, n_gpu_layers: i32, should_stop: ?StopFn, stop_ctx: ?*anyopaque) error{LlamaLoadFailed}!*Model {
     var err_buf: [512]u8 = @splat(0);
-    return pl_load(path.ptr, @intCast(n_ctx), n_gpu_layers, &err_buf, err_buf.len) orelse {
+    return pl_load(path.ptr, @intCast(n_ctx), n_gpu_layers, should_stop, stop_ctx, &err_buf, err_buf.len) orelse {
         std.log.err("llama.cpp could not load {s}: {s}", .{ path, errorText(&err_buf) });
         return error.LlamaLoadFailed;
     };
