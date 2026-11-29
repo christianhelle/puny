@@ -2,9 +2,38 @@ const std = @import("std");
 const build_options = @import("build_options");
 const client = @import("client.zig");
 const openai = @import("openai.zig");
+const cancel = @import("../core/cancel.zig");
 pub const models = @import("llama/models.zig");
+const shim = if (build_options.llama) @import("llama/shim.zig") else @import("llama/shim_stub.zig");
 
 pub const default_models_dir = "~/.cache/puny/models";
+
+/// Context window the model is loaded with, unless PUNY_LLAMA_CTX says otherwise.
+pub const default_n_ctx: u32 = 16384;
+
+/// Layers offloaded to the GPU. Harmless on a CPU-only build.
+const n_gpu_layers: i32 = 999;
+
+/// Event kinds the shim reports. Values match `pl_kind` in shim.h.
+pub const EventKind = enum(c_int) {
+    content = 0,
+    reasoning = 1,
+    tool_start = 2,
+    tool_delta = 3,
+    _,
+};
+
+/// Maps one shim event to the stream event puny's chat loop consumes. Unknown
+/// kinds map to null and are dropped.
+pub fn mapEvent(kind: EventKind, index: usize, id: []const u8, name: []const u8, text: []const u8) ?openai.StreamEvent {
+    return switch (kind) {
+        .content => .{ .content = text },
+        .reasoning => .{ .reasoning = text },
+        .tool_start => .{ .tool_call_start = .{ .index = index, .id = id, .name = name } },
+        .tool_delta => .{ .tool_call_delta = .{ .index = index, .arguments = text } },
+        _ => null,
+    };
+}
 
 /// Environment values the llama build reads. The default build never reads
 /// the environment, so this stays empty there.
@@ -25,8 +54,81 @@ fn getenv(name: [:0]const u8) ?[]const u8 {
     return std.mem.span(value);
 }
 
-/// In-process llama.cpp inference. Inference is stubbed until the llama build
-/// is wired up: without `-Dllama=true` every call reports `error.LlamaNotBuilt`.
+fn contextSize() u32 {
+    const text = getenv("PUNY_LLAMA_CTX") orelse return default_n_ctx;
+    return std.fmt.parseInt(u32, text, 10) catch default_n_ctx;
+}
+
+/// The one model this process has loaded. Native state is owned here, not by
+/// the Client: `/new` and provider rebuilds make new Clients without `deinit`,
+/// and reloading a multi-GB model each time would be far too slow.
+var loaded: ?struct {
+    model: *shim.Model,
+    path: [:0]u8,
+} = null;
+
+fn ensureLoaded(path: []const u8) !*shim.Model {
+    if (loaded) |current| {
+        if (std.mem.eql(u8, current.path, path)) return current.model;
+        shim.free(current.model);
+        std.heap.page_allocator.free(current.path);
+        loaded = null;
+    }
+    const path_z = try std.heap.page_allocator.allocSentinel(u8, path.len, 0);
+    @memcpy(path_z, path);
+    errdefer std.heap.page_allocator.free(path_z);
+    const model = try shim.load(path_z, contextSize(), n_gpu_layers);
+    loaded = .{ .model = model, .path = path_z };
+    return model;
+}
+
+/// Resolves a model id to its GGUF path, with every root found from the
+/// environment. The result lives in `arena`.
+fn resolveModelPath(arena: std.mem.Allocator, io: std.Io, models_dir: []const u8, id: []const u8) ![]u8 {
+    const roots = try models.discoverRoots(arena, io, processEnv(), models_dir);
+    return models.resolvePath(arena, io, roots, id);
+}
+
+/// Carries shim events into the caller's stream callback. Errors from the
+/// callback are kept here, since they cannot cross the C boundary.
+const Trampoline = struct {
+    callback: openai.StreamCallback,
+    err: ?anyerror = null,
+
+    fn event(
+        ctx: ?*anyopaque,
+        kind: c_int,
+        index: c_int,
+        id: ?[*]const u8,
+        id_len: usize,
+        name: ?[*]const u8,
+        name_len: usize,
+        text: ?[*]const u8,
+        text_len: usize,
+    ) callconv(.c) c_int {
+        const self: *Trampoline = @ptrCast(@alignCast(ctx.?));
+        if (cancel.isCancelled()) return 1;
+        const ev = mapEvent(
+            @fromBackingInt(@intCast(kind)),
+            @intCast(index),
+            slice(id, id_len),
+            slice(name, name_len),
+            slice(text, text_len),
+        ) orelse return 0;
+        self.callback.emit(ev) catch |err| {
+            self.err = err;
+            return 1;
+        };
+        return 0;
+    }
+
+    fn slice(ptr: ?[*]const u8, len: usize) []const u8 {
+        return if (ptr) |p| p[0..len] else "";
+    }
+};
+
+/// In-process llama.cpp inference. Without `-Dllama=true` every call that
+/// needs the engine reports `error.LlamaNotBuilt`.
 pub const Client = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -53,19 +155,64 @@ pub const Client = struct {
         return models.listAll(self.allocator, self.io, roots);
     }
 
+    /// The loaded model reports its window. Any other model has not been
+    /// loaded yet, so ask again later.
     pub fn contextLength(self: *Client, model_key: []const u8) client.ContextLookup {
-        _ = self;
-        _ = model_key;
-        return .not_loaded;
+        if (!build_options.llama) return .not_loaded;
+        const current = loaded orelse return .not_loaded;
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const path = resolveModelPath(arena.allocator(), self.io, self.models_dir, model_key) catch return .not_loaded;
+        if (!std.mem.eql(u8, current.path, path)) return .not_loaded;
+        return .from(shim.nCtx(current.model));
     }
 
     pub fn chatStreaming(self: *Client, request: openai.ChatRequest, callback: openai.StreamCallback) !void {
-        _ = self;
-        _ = request;
-        _ = callback;
-        return error.LlamaNotBuilt;
+        if (!build_options.llama) return error.LlamaNotBuilt;
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+
+        const path = try resolveModelPath(a, self.io, self.models_dir, request.model);
+        const model = try ensureLoaded(path);
+        const payload = try openai.requestPayload(a, request);
+        const temperature: f64 = request.temperature orelse -1;
+
+        var trampoline = Trampoline{ .callback = callback };
+        const usage = shim.chat(model, payload, temperature, Trampoline.event, &trampoline) catch |err| {
+            if (trampoline.err) |callback_err| return callback_err;
+            if (cancel.isCancelled()) return error.Canceled;
+            return err;
+        };
+        if (trampoline.err) |callback_err| return callback_err;
+        if (cancel.isCancelled()) return error.Canceled;
+
+        try callback.emit(.{ .usage = .{
+            .input_tokens = usage.prompt_tokens,
+            .output_tokens = usage.output_tokens,
+            .cached_input_tokens = usage.cached_tokens,
+        } });
+        try callback.emit(.{ .finish = if (usage.had_tool_calls != 0) "tool_calls" else "stop" });
     }
 };
+
+test "mapEvent maps each shim kind to its stream event" {
+    try std.testing.expectEqualStrings("hi", mapEvent(.content, 0, "", "", "hi").?.content);
+    try std.testing.expectEqualStrings("think", mapEvent(.reasoning, 0, "", "", "think").?.reasoning);
+
+    const start = mapEvent(.tool_start, 2, "call_9", "read_file", "").?.tool_call_start;
+    try std.testing.expectEqual(@as(usize, 2), start.index);
+    try std.testing.expectEqualStrings("call_9", start.id);
+    try std.testing.expectEqualStrings("read_file", start.name);
+
+    const delta = mapEvent(.tool_delta, 1, "", "", "{\"path\":").?.tool_call_delta;
+    try std.testing.expectEqual(@as(usize, 1), delta.index);
+    try std.testing.expectEqualStrings("{\"path\":", delta.arguments);
+}
+
+test "mapEvent drops kinds it does not know" {
+    try std.testing.expect(mapEvent(@fromBackingInt(@intCast(99)), 0, "", "", "x") == null);
+}
 
 test "contextLength asks again later when no model is loaded" {
     var c = Client.init(std.testing.allocator, std.testing.io, default_models_dir);
@@ -74,6 +221,7 @@ test "contextLength asks again later when no model is loaded" {
 }
 
 test "chatStreaming reports LlamaNotBuilt in the default build" {
+    if (build_options.llama) return error.SkipZigTest;
     var c = Client.init(std.testing.allocator, std.testing.io, default_models_dir);
     defer c.deinit();
     const request = openai.ChatRequest{ .model = "local:x.gguf", .messages = &.{.{ .user = "hi" }}, .tools = &.{} };
