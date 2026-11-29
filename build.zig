@@ -271,7 +271,8 @@ fn addPunyExecutable(
             .optimize = optimize,
             // Size builds have no debug info or stack tracing, so unwind
             // tables are dead weight there; dropping them costs no speed.
-            .unwind_tables = if (optimize == .small) .none else null,
+            // llama.cpp is C++ and throws, so it keeps them.
+            .unwind_tables = if (optimize == .small and llama == null) .none else null,
         }),
     });
     exe.root_module.addOptions("build_options", build_options);
