@@ -149,9 +149,9 @@ pub const Client = struct {
         _ = self;
     }
 
+    /// A new url is a new models dir; the other settings are for HTTP clients.
     pub fn setConfig(self: *Client, config: client.ClientConfig) void {
-        _ = self;
-        _ = config;
+        if (config.base_url) |dir| self.models_dir = dir;
     }
 
     pub fn listModels(self: *Client) !client.Owned(client.ModelsList) {
@@ -227,6 +227,15 @@ test "mapEvent drops kinds it does not know" {
 
 test "mapEvent drops cancellation polls" {
     try std.testing.expect(mapEvent(.poll, 0, "", "", "") == null);
+}
+
+test "setConfig switches the models dir and keeps it when no url is given" {
+    var c = Client.init(std.testing.allocator, std.testing.io, "/old");
+    defer c.deinit();
+    c.setConfig(.{ .base_url = "/new" });
+    try std.testing.expectEqualStrings("/new", c.models_dir);
+    c.setConfig(.{});
+    try std.testing.expectEqualStrings("/new", c.models_dir);
 }
 
 test "contextLength asks again later when no model is loaded" {
