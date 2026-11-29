@@ -422,11 +422,21 @@ pub fn resolvePath(allocator: std.mem.Allocator, io: std.Io, roots: Roots, id: [
     return allocator.dupe(u8, path);
 }
 
+/// True when a path component is `..`, split on either separator. A name
+/// such as `model..gguf` is fine.
+fn hasParentComponent(locator: []const u8) bool {
+    var parts = std.mem.tokenizeAny(u8, locator, "/\\");
+    while (parts.next()) |part| {
+        if (std.mem.eql(u8, part, "..")) return true;
+    }
+    return false;
+}
+
 fn resolveScratch(a: std.mem.Allocator, io: std.Io, roots: Roots, id: []const u8) ![]const u8 {
     const colon = std.mem.indexOfScalar(u8, id, ':') orelse return error.UnknownModelSource;
     const source = id[0..colon];
     const locator = id[colon + 1 ..];
-    if (std.mem.indexOf(u8, locator, "..") != null) return error.ModelNotFound;
+    if (hasParentComponent(locator)) return error.ModelNotFound;
 
     if (std.mem.eql(u8, source, "local")) {
         const root = roots.local orelse return error.ModelNotFound;
@@ -682,9 +692,28 @@ test "resolvePath maps every listed id back to its file" {
     try std.testing.expect(fileExists(io, hf_path));
 }
 
+test "resolvePath accepts filenames that contain two dots" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try writeFixture(io, tmp, "local/model..gguf", "x");
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const roots = Roots{ .local = try tmpPath(a, tmp, &.{"local"}) };
+
+    const path = try resolvePath(std.testing.allocator, io, roots, "local:model..gguf");
+    defer std.testing.allocator.free(path);
+    try std.testing.expect(fileExists(io, path));
+}
+
 test "resolvePath rejects traversal and unknown sources" {
     const roots = Roots{ .local = "/models", .lmstudio = "/lm" };
     try std.testing.expectError(error.ModelNotFound, resolvePath(std.testing.allocator, std.testing.io, roots, "local:../secret.gguf"));
+    try std.testing.expectError(error.ModelNotFound, resolvePath(std.testing.allocator, std.testing.io, roots, "lmstudio:pub/../../secret.gguf"));
+    try std.testing.expectError(error.ModelNotFound, resolvePath(std.testing.allocator, std.testing.io, roots, "lmstudio:pub\\..\\secret.gguf"));
+    try std.testing.expectError(error.ModelNotFound, resolvePath(std.testing.allocator, std.testing.io, roots, "local:.."));
     try std.testing.expectError(error.UnknownModelSource, resolvePath(std.testing.allocator, std.testing.io, roots, "mystery:x.gguf"));
     try std.testing.expectError(error.UnknownModelSource, resolvePath(std.testing.allocator, std.testing.io, roots, "no-colon"));
     try std.testing.expectError(error.ModelNotFound, resolvePath(std.testing.allocator, std.testing.io, roots, "hf:org/repo/x.gguf"));
