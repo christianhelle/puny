@@ -453,3 +453,33 @@ test "runChatWithRetry sleeps the canonical backoff delay between retries" {
     try std.testing.expectEqual(expected_1, recorder.sleeps.items[0]);
     try std.testing.expectEqual(expected_2, recorder.sleeps.items[1]);
 }
+
+test "runChatWithRetry tells a build without llama.cpp how to get it" {
+    if (@import("build_options").llama) return error.SkipZigTest;
+    const provider = @import("../providers/provider.zig");
+    const llama = @import("../providers/llama.zig");
+
+    var recorder: test_support.RecordingIo = undefined;
+    recorder.init(std.testing.allocator);
+    defer recorder.deinit();
+
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+
+    var prov = provider.Provider{ .llama = llama.Client.init(std.testing.allocator, std.testing.io, llama.default_models_dir) };
+    defer prov.deinit();
+    var prng = std.Random.DefaultPrng.init(7);
+    const outcome = try runChatWithRetry(
+        &prov,
+        std.testing.allocator,
+        .{ .model = "local:x.gguf", .messages = &.{}, .tools = &.{} },
+        noopStreamCallback(),
+        recorder.io,
+        prng.random(),
+        &output.writer,
+    );
+
+    try std.testing.expectEqual(ChatRetryOutcome{ .failed = error.LlamaNotBuilt }, outcome);
+    try std.testing.expectEqual(@as(usize, 0), recorder.sleeps.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "rebuild with -Dllama=true") != null);
+}
