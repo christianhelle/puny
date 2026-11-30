@@ -60,8 +60,16 @@ fn getenv(name: [:0]const u8) ?[]const u8 {
 }
 
 fn contextSize() u32 {
-    const text = getenv("PUNY_LLAMA_CTX") orelse return default_n_ctx;
-    return std.fmt.parseInt(u32, text, 10) catch default_n_ctx;
+    return parseContextSize(getenv("PUNY_LLAMA_CTX"));
+}
+
+/// A `PUNY_LLAMA_CTX` value, or the default when it is unset, not a number,
+/// zero, or too large for llama.cpp's `int` context size.
+fn parseContextSize(text: ?[]const u8) u32 {
+    const value = text orelse return default_n_ctx;
+    const size = std.fmt.parseInt(u32, value, 10) catch return default_n_ctx;
+    if (size == 0 or size > std.math.maxInt(c_int)) return default_n_ctx;
+    return size;
 }
 
 /// The one model this process has loaded. Native state is owned here, not by
@@ -209,6 +217,14 @@ pub const Client = struct {
         try callback.emit(.{ .finish = if (usage.had_tool_calls != 0) "tool_calls" else "stop" });
     }
 };
+
+test "parseContextSize keeps sizes llama.cpp accepts and defaults the rest" {
+    try std.testing.expectEqual(default_n_ctx, parseContextSize(null));
+    try std.testing.expectEqual(@as(u32, 32768), parseContextSize("32768"));
+    try std.testing.expectEqual(default_n_ctx, parseContextSize("0"));
+    try std.testing.expectEqual(default_n_ctx, parseContextSize("2147483648"));
+    try std.testing.expectEqual(default_n_ctx, parseContextSize("lots"));
+}
 
 test "mapEvent maps each shim kind to its stream event" {
     try std.testing.expectEqualStrings("hi", mapEvent(.content, 0, "", "", "hi").?.content);

@@ -68,8 +68,12 @@ fn errorText(buf: []const u8) []const u8 {
 /// Loads a GGUF file. The model is owned by the caller until `free`. The load
 /// stops early when `should_stop` returns non-zero.
 pub fn load(path: [:0]const u8, n_ctx: u32, n_gpu_layers: i32, should_stop: ?StopFn, stop_ctx: ?*anyopaque) error{LlamaLoadFailed}!*Model {
+    const ctx_size = std.math.cast(c_int, n_ctx) orelse {
+        std.log.err("llama.cpp context size {d} is too large", .{n_ctx});
+        return error.LlamaLoadFailed;
+    };
     var err_buf: [512]u8 = @splat(0);
-    return pl_load(path.ptr, @intCast(n_ctx), n_gpu_layers, should_stop, stop_ctx, &err_buf, err_buf.len) orelse {
+    return pl_load(path.ptr, ctx_size, n_gpu_layers, should_stop, stop_ctx, &err_buf, err_buf.len) orelse {
         std.log.err("llama.cpp could not load {s}: {s}", .{ path, errorText(&err_buf) });
         return error.LlamaLoadFailed;
     };
