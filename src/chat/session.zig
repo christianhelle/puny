@@ -705,7 +705,7 @@ fn abandonTurn(ctx: *ChatLoopContext, usage: ?openai.TurnUsage, estimated: bool,
         .failed => rollBackFailedTurn(ctx.messages),
     }
     while (skills.takePendingSkill(ctx.messages_arena.allocator())) |_| {}
-    ctx.session_stats.finalizeTurn(usage, estimated, false);
+    ctx.session_stats.finalizeTurn(usage, .{ .estimated = estimated, .complete = false });
     if (reason == .failed) {
         try ctx.stdout_writer.print(
             "\n{s}Removed that message from the conversation. Send it again to retry.{s}\n",
@@ -779,7 +779,7 @@ fn runTurn(ctx: *ChatLoopContext) !TurnReport {
             try printNotice(ctx.stdout_writer, "Skill: {s}", .{pending.name});
         }
 
-        ctx.session_stats.finalizeTurn(result.usage, result.usage_estimated, result.turn_complete);
+        ctx.session_stats.finalizeTurn(result.usage, .{ .estimated = result.usage_estimated, .complete = result.turn_complete });
 
         // Tool results are in place by now, so every tool call stays paired.
         // At the request limit, typed lines wait for the next prompt rather

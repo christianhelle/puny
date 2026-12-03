@@ -242,7 +242,7 @@ pub fn summarize(
         estimated.decode_seconds = measured;
         break :timed estimated;
     };
-    session_stats.finalizeTurn(usage_with_window, acc.usage == null, false);
+    session_stats.finalizeTurn(usage_with_window, .{ .estimated = acc.usage == null });
     usage_out.* = .{
         .usage = usage_with_window,
         .estimated = acc.usage == null,

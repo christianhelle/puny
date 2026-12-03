@@ -101,6 +101,18 @@ pub const ModelEntry = struct {
     stats: PerModelStats,
 };
 
+/// How a request's usage relates to the turn it belongs to. A struct rather
+/// than two adjacent booleans: at a call site `false, true` names nothing, and
+/// transposing them compiles — silently marking every rate `~` forever, since
+/// the estimated flag is sticky.
+pub const TurnCompletion = struct {
+    /// Whether `usage` was derived from character counts because the provider
+    /// reported none, rather than reported by the provider.
+    estimated: bool = false,
+    /// Whether this was the turn's final request, so the turn counter advances.
+    complete: bool = false,
+};
+
 pub const SessionStats = struct {
     allocator: std.mem.Allocator,
     models: std.ArrayList(ModelEntry),
@@ -224,11 +236,9 @@ pub const SessionStats = struct {
 
     /// Reconcile the streamed estimates with authoritative provider usage and,
     /// if the turn loop iteration is complete, increment the turn counter.
-    /// `estimated` says whether `usage` was derived from character counts rather
-    /// than reported by the provider, so the rate can be marked as such.
-    pub fn finalizeTurn(self: *@This(), usage: ?openai.TurnUsage, estimated: bool, turn_complete: bool) void {
+    pub fn finalizeTurn(self: *@This(), usage: ?openai.TurnUsage, status: TurnCompletion) void {
         const stats = self.activeModelStats();
-        self.current_turn_estimated = estimated;
+        self.current_turn_estimated = status.estimated;
         // A USD-billed request with no usage reported cannot be priced either.
         if (usage == null and self.billsUsd()) {
             stats.usd_requests += 1;
@@ -283,7 +293,7 @@ pub const SessionStats = struct {
             }
         }
 
-        if (turn_complete) stats.turn_count += 1;
+        if (status.complete) stats.turn_count += 1;
     }
 
     fn totalTurns(self: *const @This()) usize {
@@ -524,9 +534,9 @@ test "SessionStats.print reports the token-weighted rate, not a mean of rates" {
     defer stats.deinit();
     // A 2-token tool call at 1000 tok/s and a 500-token answer at 50 tok/s.
     try stats.beginTurn("model-a", 10);
-    stats.finalizeTurn(.{ .input_tokens = 10, .output_tokens = 2, .tokens_per_second = 1000.0 }, false, false);
+    stats.finalizeTurn(.{ .input_tokens = 10, .output_tokens = 2, .tokens_per_second = 1000.0 }, .{ .estimated = false, .complete = false });
     try stats.beginTurn("model-a", 10);
-    stats.finalizeTurn(.{ .input_tokens = 10, .output_tokens = 500, .tokens_per_second = 50.0 }, false, true);
+    stats.finalizeTurn(.{ .input_tokens = 10, .output_tokens = 500, .tokens_per_second = 50.0 }, .{ .estimated = false, .complete = true });
 
     var output = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer output.deinit();
@@ -541,7 +551,7 @@ test "SessionStats.print omits the rate when no request could be timed" {
     var stats = SessionStats.init(std.testing.allocator, std.testing.io);
     defer stats.deinit();
     try stats.beginTurn("model-a", 10);
-    stats.finalizeTurn(.{ .input_tokens = 10, .output_tokens = 500 }, false, true);
+    stats.finalizeTurn(.{ .input_tokens = 10, .output_tokens = 500 }, .{ .estimated = false, .complete = true });
 
     var output = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer output.deinit();
@@ -555,7 +565,7 @@ test "SessionStats.print marks a rate built from estimated usage with a tilde" {
     defer stats.deinit();
     try stats.beginTurn("model-a", 10);
     // The provider sent no usage, so the token count is a chars/4 guess.
-    stats.finalizeTurn(.{ .input_tokens = 10, .output_tokens = 500, .decode_seconds = 2.0 }, true, true);
+    stats.finalizeTurn(.{ .input_tokens = 10, .output_tokens = 500, .decode_seconds = 2.0 }, .{ .estimated = true, .complete = true });
 
     var output = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer output.deinit();
@@ -570,7 +580,7 @@ test "SessionStats.print leaves a reported rate unmarked" {
     var stats = SessionStats.init(std.testing.allocator, std.testing.io);
     defer stats.deinit();
     try stats.beginTurn("model-a", 10);
-    stats.finalizeTurn(.{ .input_tokens = 10, .output_tokens = 500, .decode_seconds = 2.0 }, false, true);
+    stats.finalizeTurn(.{ .input_tokens = 10, .output_tokens = 500, .decode_seconds = 2.0 }, .{ .estimated = false, .complete = true });
 
     var output = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer output.deinit();
@@ -613,7 +623,7 @@ test "SessionStats.print omits a rate that would round to 0.0" {
     defer stats.deinit();
     try stats.beginTurn("model-a", 10);
     // 1 token over 100 seconds is 0.01 tok/s, which would print as "0.0".
-    stats.finalizeTurn(.{ .input_tokens = 10, .output_tokens = 1, .decode_seconds = 100.0 }, false, true);
+    stats.finalizeTurn(.{ .input_tokens = 10, .output_tokens = 1, .decode_seconds = 100.0 }, .{ .estimated = false, .complete = true });
 
     var output = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer output.deinit();
@@ -665,11 +675,11 @@ test "SessionStats.print says when the rate covers only part of the output" {
     var stats = SessionStats.init(std.testing.allocator, std.testing.io);
     defer stats.deinit();
     try stats.beginTurn("model-a", 10);
-    stats.finalizeTurn(.{ .input_tokens = 10, .output_tokens = 500, .decode_seconds = 2.0 }, false, false);
+    stats.finalizeTurn(.{ .input_tokens = 10, .output_tokens = 500, .decode_seconds = 2.0 }, .{ .estimated = false, .complete = false });
     // This request reported tokens but no timing, so the rate describes only
     // the first request's tokens.
     try stats.beginTurn("model-a", 10);
-    stats.finalizeTurn(.{ .input_tokens = 10, .output_tokens = 500 }, false, true);
+    stats.finalizeTurn(.{ .input_tokens = 10, .output_tokens = 500 }, .{ .estimated = false, .complete = true });
 
     var output = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer output.deinit();
@@ -723,7 +733,7 @@ test "SessionStats finalizes turn and reconciles usage" {
         .reasoning_output_tokens = 1,
         .tokens_per_second = 10.0,
         .time_to_first_token_seconds = 0.4,
-    }, false, true);
+    }, .{ .estimated = false, .complete = true });
 
     const model_stats = &stats.models.items[0].stats;
     try std.testing.expectEqual(@as(usize, 1), model_stats.turn_count);
@@ -739,7 +749,7 @@ test "SessionStats keeps partial tokens on cancelled turn" {
     defer stats.deinit();
     try stats.beginTurn("model-a", 20);
     stats.addStreamingOutput(7, null);
-    stats.finalizeTurn(null, false, false);
+    stats.finalizeTurn(null, .{ .estimated = false, .complete = false });
 
     const model_stats = &stats.models.items[0].stats;
     try std.testing.expectEqual(@as(usize, 0), model_stats.turn_count);
@@ -753,11 +763,11 @@ test "SessionStats attributes usage to correct model" {
 
     try stats.beginTurn("model-a", 10);
     stats.addStreamingOutput(5, null);
-    stats.finalizeTurn(.{ .input_tokens = 12, .output_tokens = 8 }, false, true);
+    stats.finalizeTurn(.{ .input_tokens = 12, .output_tokens = 8 }, .{ .estimated = false, .complete = true });
 
     try stats.beginTurn("model-b", 20);
     stats.addStreamingOutput(4, null);
-    stats.finalizeTurn(.{ .input_tokens = 22, .output_tokens = 6 }, false, true);
+    stats.finalizeTurn(.{ .input_tokens = 22, .output_tokens = 6 }, .{ .estimated = false, .complete = true });
 
     try std.testing.expectEqual(@as(usize, 2), stats.models.items.len);
     try std.testing.expectEqualStrings("model-a", stats.models.items[0].model_key);
@@ -781,10 +791,10 @@ test "SessionStats reuses existing model entry" {
     defer stats.deinit();
 
     try stats.beginTurn("model-a", 10);
-    stats.finalizeTurn(.{ .input_tokens = 10, .output_tokens = 5 }, false, true);
+    stats.finalizeTurn(.{ .input_tokens = 10, .output_tokens = 5 }, .{ .estimated = false, .complete = true });
 
     try stats.beginTurn("model-a", 8);
-    stats.finalizeTurn(.{ .input_tokens = 8, .output_tokens = 4 }, false, true);
+    stats.finalizeTurn(.{ .input_tokens = 8, .output_tokens = 4 }, .{ .estimated = false, .complete = true });
 
     try std.testing.expectEqual(@as(usize, 1), stats.models.items.len);
     const model_stats = &stats.models.items[0].stats;
@@ -798,10 +808,10 @@ test "SessionStats skips models without finalized turns" {
     defer stats.deinit();
 
     try stats.beginTurn("model-a", 10);
-    stats.finalizeTurn(.{ .input_tokens = 10, .output_tokens = 5 }, false, true);
+    stats.finalizeTurn(.{ .input_tokens = 10, .output_tokens = 5 }, .{ .estimated = false, .complete = true });
 
     try stats.beginTurn("model-b", 8);
-    stats.finalizeTurn(null, false, false);
+    stats.finalizeTurn(null, .{ .estimated = false, .complete = false });
 
     try std.testing.expectEqual(@as(usize, 2), stats.models.items.len);
     try std.testing.expectEqual(@as(usize, 1), stats.totalTurns());
@@ -812,7 +822,7 @@ test "SessionStats.print per-model total includes reasoning tokens" {
     defer stats.deinit();
     try stats.beginTurn("model-a", 10);
     stats.addStreamingOutput(5, 3);
-    stats.finalizeTurn(.{ .input_tokens = 12, .output_tokens = 8, .reasoning_output_tokens = 3 }, false, true);
+    stats.finalizeTurn(.{ .input_tokens = 12, .output_tokens = 8, .reasoning_output_tokens = 3 }, .{ .estimated = false, .complete = true });
 
     var output = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer output.deinit();
@@ -826,7 +836,7 @@ test "SessionStats.print groups large token counts with commas" {
     var stats = SessionStats.init(std.testing.allocator, std.testing.io);
     defer stats.deinit();
     try stats.beginTurn("model-a", 1_234_567);
-    stats.finalizeTurn(.{ .input_tokens = 1_234_567, .output_tokens = 89_012, .reasoning_output_tokens = 2_345 }, false, true);
+    stats.finalizeTurn(.{ .input_tokens = 1_234_567, .output_tokens = 89_012, .reasoning_output_tokens = 2_345 }, .{ .estimated = false, .complete = true });
 
     var output = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer output.deinit();
@@ -842,9 +852,9 @@ test "SessionStats.print shows cached share of input tokens" {
     var stats = SessionStats.init(std.testing.allocator, std.testing.io);
     defer stats.deinit();
     try stats.beginTurn("model-a", 900);
-    stats.finalizeTurn(.{ .input_tokens = 1_000, .output_tokens = 5, .cached_input_tokens = 800 }, false, true);
+    stats.finalizeTurn(.{ .input_tokens = 1_000, .output_tokens = 5, .cached_input_tokens = 800 }, .{ .estimated = false, .complete = true });
     try stats.beginTurn("model-a", 1_900);
-    stats.finalizeTurn(.{ .input_tokens = 2_000, .output_tokens = 5, .cached_input_tokens = 1_000 }, false, true);
+    stats.finalizeTurn(.{ .input_tokens = 2_000, .output_tokens = 5, .cached_input_tokens = 1_000 }, .{ .estimated = false, .complete = true });
 
     var output = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer output.deinit();
@@ -873,7 +883,7 @@ test "SessionStats.print shows model with partial turn" {
 
     try stats.beginTurn("model-a", 10);
     stats.addStreamingOutput(2, null);
-    stats.finalizeTurn(null, false, false);
+    stats.finalizeTurn(null, .{ .estimated = false, .complete = false });
 
     var output = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer output.deinit();
@@ -907,11 +917,11 @@ test "SessionStats totalTokens sums input output and reasoning across models" {
 
     try stats.beginTurn("model-a", 10);
     stats.addStreamingOutput(5, null);
-    stats.finalizeTurn(.{ .input_tokens = 12, .output_tokens = 8, .reasoning_output_tokens = 1 }, false, true);
+    stats.finalizeTurn(.{ .input_tokens = 12, .output_tokens = 8, .reasoning_output_tokens = 1 }, .{ .estimated = false, .complete = true });
 
     try stats.beginTurn("model-b", 20);
     stats.addStreamingOutput(4, null);
-    stats.finalizeTurn(.{ .input_tokens = 22, .output_tokens = 6 }, false, true);
+    stats.finalizeTurn(.{ .input_tokens = 22, .output_tokens = 6 }, .{ .estimated = false, .complete = true });
 
     // model-a: 12 in + 7 plain out + 1 reasoning = 20; model-b: 22 + 6 = 28.
     try std.testing.expectEqual(@as(i64, 48), stats.totalTokens());
@@ -928,7 +938,7 @@ test "SessionStats totalTokens includes reasoning tokens" {
     defer stats.deinit();
     try stats.beginTurn("model-a", 10);
     stats.addStreamingOutput(5, 3);
-    stats.finalizeTurn(.{ .input_tokens = 12, .output_tokens = 8, .reasoning_output_tokens = 3 }, false, true);
+    stats.finalizeTurn(.{ .input_tokens = 12, .output_tokens = 8, .reasoning_output_tokens = 3 }, .{ .estimated = false, .complete = true });
 
     // 12 in + 5 plain out (8 - 3) + 3 reasoning = 20.
     try std.testing.expectEqual(@as(i64, 20), stats.totalTokens());
@@ -950,9 +960,9 @@ test "SessionStats.print counts every request a turn makes" {
     defer stats.deinit();
     // One turn: a tool call, then the reply that follows its result.
     try stats.beginTurn("model-a", 100);
-    stats.finalizeTurn(.{ .input_tokens = 100, .output_tokens = 5 }, false, false);
+    stats.finalizeTurn(.{ .input_tokens = 100, .output_tokens = 5 }, .{ .estimated = false, .complete = false });
     try stats.beginTurn("model-a", 200);
-    stats.finalizeTurn(.{ .input_tokens = 200, .output_tokens = 5 }, false, true);
+    stats.finalizeTurn(.{ .input_tokens = 200, .output_tokens = 5 }, .{ .estimated = false, .complete = true });
 
     var output = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer output.deinit();
@@ -966,11 +976,11 @@ test "SessionStats sums the AI Credits each request reports" {
     var stats = SessionStats.init(std.testing.allocator, std.testing.io);
     defer stats.deinit();
     try stats.beginTurn("model-a", 100);
-    stats.finalizeTurn(.{ .input_tokens = 100, .output_tokens = 5, .nano_ai_credits = 250_000_000 }, false, false);
+    stats.finalizeTurn(.{ .input_tokens = 100, .output_tokens = 5, .nano_ai_credits = 250_000_000 }, .{ .estimated = false, .complete = false });
     try stats.beginTurn("model-a", 200);
-    stats.finalizeTurn(.{ .input_tokens = 200, .output_tokens = 5, .nano_ai_credits = 500_000_000 }, false, true);
+    stats.finalizeTurn(.{ .input_tokens = 200, .output_tokens = 5, .nano_ai_credits = 500_000_000 }, .{ .estimated = false, .complete = true });
     try stats.beginTurn("model-a", 300);
-    stats.finalizeTurn(null, false, false);
+    stats.finalizeTurn(null, .{ .estimated = false, .complete = false });
 
     const model_stats = &stats.models.items[0].stats;
     try std.testing.expectEqual(@as(i64, 750_000_000), model_stats.nano_ai_credits);
@@ -981,9 +991,9 @@ test "SessionStats.print shows AI Credits per model and for the session" {
     var stats = SessionStats.init(std.testing.allocator, std.testing.io);
     defer stats.deinit();
     try stats.beginTurn("model-a", 100);
-    stats.finalizeTurn(.{ .input_tokens = 100, .output_tokens = 5, .nano_ai_credits = 1_234_500_000_000 }, false, true);
+    stats.finalizeTurn(.{ .input_tokens = 100, .output_tokens = 5, .nano_ai_credits = 1_234_500_000_000 }, .{ .estimated = false, .complete = true });
     try stats.beginTurn("model-b", 100);
-    stats.finalizeTurn(.{ .input_tokens = 100, .output_tokens = 5, .nano_ai_credits = 71_277_500 }, false, true);
+    stats.finalizeTurn(.{ .input_tokens = 100, .output_tokens = 5, .nano_ai_credits = 71_277_500 }, .{ .estimated = false, .complete = true });
 
     var output = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer output.deinit();
@@ -999,9 +1009,9 @@ test "SessionStats.print says when some requests reported no AI Credits" {
     var stats = SessionStats.init(std.testing.allocator, std.testing.io);
     defer stats.deinit();
     try stats.beginTurn("model-a", 100);
-    stats.finalizeTurn(.{ .input_tokens = 100, .output_tokens = 5, .nano_ai_credits = 2_000_000_000 }, false, false);
+    stats.finalizeTurn(.{ .input_tokens = 100, .output_tokens = 5, .nano_ai_credits = 2_000_000_000 }, .{ .estimated = false, .complete = false });
     try stats.beginTurn("model-a", 200);
-    stats.finalizeTurn(null, false, false);
+    stats.finalizeTurn(null, .{ .estimated = false, .complete = false });
 
     var output = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer output.deinit();
@@ -1014,14 +1024,14 @@ test "SessionStats.totalAiCredits is partial only when a billed model missed a c
     var stats = SessionStats.init(std.testing.allocator, std.testing.io);
     defer stats.deinit();
     try stats.beginTurn("billed", 100);
-    stats.finalizeTurn(.{ .input_tokens = 100, .output_tokens = 5, .nano_ai_credits = 2_000_000_000 }, false, true);
+    stats.finalizeTurn(.{ .input_tokens = 100, .output_tokens = 5, .nano_ai_credits = 2_000_000_000 }, .{ .estimated = false, .complete = true });
     // A model that never reports credits leaves the total complete.
     try stats.beginTurn("unbilled", 100);
-    stats.finalizeTurn(.{ .input_tokens = 100, .output_tokens = 5 }, false, true);
+    stats.finalizeTurn(.{ .input_tokens = 100, .output_tokens = 5 }, .{ .estimated = false, .complete = true });
     try std.testing.expectEqual(token_stats.AiCredits{ .nano = 2_000_000_000 }, stats.totalAiCredits().?);
 
     try stats.beginTurn("billed", 200);
-    stats.finalizeTurn(null, false, false);
+    stats.finalizeTurn(null, .{ .estimated = false, .complete = false });
     try std.testing.expectEqual(token_stats.AiCredits{ .nano = 2_000_000_000, .partial = true }, stats.totalAiCredits().?);
 }
 
@@ -1029,7 +1039,7 @@ test "SessionStats.print omits AI Credits when no request reports them" {
     var stats = SessionStats.init(std.testing.allocator, std.testing.io);
     defer stats.deinit();
     try stats.beginTurn("model-a", 100);
-    stats.finalizeTurn(.{ .input_tokens = 100, .output_tokens = 5 }, false, true);
+    stats.finalizeTurn(.{ .input_tokens = 100, .output_tokens = 5 }, .{ .estimated = false, .complete = true });
 
     var output = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer output.deinit();
@@ -1050,7 +1060,7 @@ test "SessionStats prices a request with the rates set for the model" {
     defer stats.deinit();
     stats.setPrices(.{ .priced = cheap_pricing });
     try stats.beginTurn("model-a", 1_000);
-    stats.finalizeTurn(.{ .input_tokens = 1_000, .output_tokens = 500 }, false, true);
+    stats.finalizeTurn(.{ .input_tokens = 1_000, .output_tokens = 500 }, .{ .estimated = false, .complete = true });
 
     // 1,000 in * $1/M + 500 out * $2/M = $0.002.
     try std.testing.expectEqual(token_stats.Usd{ .nano = 2_000_000 }, stats.turnUsd().?);
@@ -1071,7 +1081,7 @@ test "SessionStats prices a long prompt with the rates above its tier" {
         }},
     } });
     try stats.beginTurn("model-a", 300_000);
-    stats.finalizeTurn(.{ .input_tokens = 300_000, .output_tokens = 0 }, false, true);
+    stats.finalizeTurn(.{ .input_tokens = 300_000, .output_tokens = 0 }, .{ .estimated = false, .complete = true });
 
     // 300,000 * $3/M = $0.90.
     try std.testing.expectEqual(token_stats.Usd{ .nano = 900_000_000 }, stats.turnUsd().?);
@@ -1083,10 +1093,10 @@ test "SessionStats adds every request in a turn to its cost" {
     stats.setPrices(.{ .priced = cheap_pricing });
     stats.beginUsdTurn();
     try stats.beginTurn("model-a", 1_000);
-    stats.finalizeTurn(.{ .input_tokens = 1_000, .output_tokens = 500 }, false, false);
+    stats.finalizeTurn(.{ .input_tokens = 1_000, .output_tokens = 500 }, .{ .estimated = false, .complete = false });
     // A compaction summary between requests is charged the same way.
     try stats.beginTurn("model-a", 1_000);
-    stats.finalizeTurn(.{ .input_tokens = 1_000, .output_tokens = 500 }, false, true);
+    stats.finalizeTurn(.{ .input_tokens = 1_000, .output_tokens = 500 }, .{ .estimated = false, .complete = true });
 
     try std.testing.expectEqual(token_stats.Usd{ .nano = 4_000_000 }, stats.turnUsd().?);
 
@@ -1100,10 +1110,10 @@ test "SessionStats marks a turn partial when one request was unpriced" {
     stats.setPrices(.{ .priced = cheap_pricing });
     stats.beginUsdTurn();
     try stats.beginTurn("model-a", 1_000);
-    stats.finalizeTurn(.{ .input_tokens = 1_000, .output_tokens = 500 }, false, false);
+    stats.finalizeTurn(.{ .input_tokens = 1_000, .output_tokens = 500 }, .{ .estimated = false, .complete = false });
     stats.setPrices(.unknown);
     try stats.beginTurn("model-a", 1_000);
-    stats.finalizeTurn(.{ .input_tokens = 1_000, .output_tokens = 500 }, false, true);
+    stats.finalizeTurn(.{ .input_tokens = 1_000, .output_tokens = 500 }, .{ .estimated = false, .complete = true });
 
     try std.testing.expectEqual(token_stats.Usd{ .nano = 2_000_000, .partial = true }, stats.turnUsd().?);
 }
@@ -1112,7 +1122,7 @@ test "SessionStats leaves costs out when the model has no prices" {
     var stats = SessionStats.init(std.testing.allocator, std.testing.io);
     defer stats.deinit();
     try stats.beginTurn("model-a", 1_000);
-    stats.finalizeTurn(.{ .input_tokens = 1_000, .output_tokens = 500 }, false, true);
+    stats.finalizeTurn(.{ .input_tokens = 1_000, .output_tokens = 500 }, .{ .estimated = false, .complete = true });
 
     try std.testing.expectEqual(@as(?token_stats.Usd, null), stats.turnUsd());
     try std.testing.expectEqual(@as(i64, 0), stats.models.items[0].stats.nano_usd);
@@ -1125,9 +1135,9 @@ test "SessionStats.totalUsd sums priced requests and marks a partial total" {
     defer stats.deinit();
     stats.setPrices(.{ .priced = cheap_pricing });
     try stats.beginTurn("model-a", 1_000);
-    stats.finalizeTurn(.{ .input_tokens = 1_000, .output_tokens = 500 }, false, false);
+    stats.finalizeTurn(.{ .input_tokens = 1_000, .output_tokens = 500 }, .{ .estimated = false, .complete = false });
     try stats.beginTurn("model-a", 1_000);
-    stats.finalizeTurn(null, false, true);
+    stats.finalizeTurn(null, .{ .estimated = false, .complete = true });
 
     try std.testing.expectEqual(token_stats.Usd{ .nano = 2_000_000, .partial = true }, stats.totalUsd().?);
 }
@@ -1137,7 +1147,7 @@ test "SessionStats marks a total partial when a USD model has no prices" {
     defer stats.deinit();
     stats.setPrices(.unknown);
     try stats.beginTurn("model-a", 1_000);
-    stats.finalizeTurn(.{ .input_tokens = 1_000, .output_tokens = 500 }, false, true);
+    stats.finalizeTurn(.{ .input_tokens = 1_000, .output_tokens = 500 }, .{ .estimated = false, .complete = true });
 
     try std.testing.expect(stats.billsUsd());
     try std.testing.expectEqual(@as(?token_stats.Usd, null), stats.turnUsd());
@@ -1154,7 +1164,7 @@ test "SessionStats.print shows an unknown cost as n/a with a plus" {
     defer stats.deinit();
     stats.setPrices(.unknown);
     try stats.beginTurn("model-a", 1_000);
-    stats.finalizeTurn(.{ .input_tokens = 1_000, .output_tokens = 500 }, false, true);
+    stats.finalizeTurn(.{ .input_tokens = 1_000, .output_tokens = 500 }, .{ .estimated = false, .complete = true });
 
     var output = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer output.deinit();
@@ -1170,7 +1180,7 @@ test "SessionStats.print shows the cost per model and for the session" {
     defer stats.deinit();
     stats.setPrices(.{ .priced = .{ .base = .{ .input = 1_000_000_000, .output = 2_000_000_000 } } });
     try stats.beginTurn("model-a", 1_000);
-    stats.finalizeTurn(.{ .input_tokens = 1_000, .output_tokens = 500 }, false, true);
+    stats.finalizeTurn(.{ .input_tokens = 1_000, .output_tokens = 500 }, .{ .estimated = false, .complete = true });
 
     var output = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer output.deinit();
@@ -1186,9 +1196,9 @@ test "SessionStats.print says when some requests were unpriced" {
     defer stats.deinit();
     stats.setPrices(.{ .priced = cheap_pricing });
     try stats.beginTurn("model-a", 1_000);
-    stats.finalizeTurn(.{ .input_tokens = 1_000, .output_tokens = 500 }, false, false);
+    stats.finalizeTurn(.{ .input_tokens = 1_000, .output_tokens = 500 }, .{ .estimated = false, .complete = false });
     try stats.beginTurn("model-a", 1_000);
-    stats.finalizeTurn(null, false, false);
+    stats.finalizeTurn(null, .{ .estimated = false, .complete = false });
 
     var output = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer output.deinit();
@@ -1201,7 +1211,7 @@ test "SessionStats.print omits cost when no request was priced" {
     var stats = SessionStats.init(std.testing.allocator, std.testing.io);
     defer stats.deinit();
     try stats.beginTurn("model-a", 1_000);
-    stats.finalizeTurn(.{ .input_tokens = 1_000, .output_tokens = 500 }, false, true);
+    stats.finalizeTurn(.{ .input_tokens = 1_000, .output_tokens = 500 }, .{ .estimated = false, .complete = true });
 
     var output = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer output.deinit();
