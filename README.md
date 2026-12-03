@@ -1086,6 +1086,7 @@ The mock provider returns canned responses and simulates tool calls based on key
 | `help`                     | Lists every prompt the mock understands, with descriptions |
 | `choice`                   | Calls `ask_user` tool with a database question |
 | `error`, `timeout`, `fail` | Simulates a network error                     |
+| `drop`                     | Streams output and usage, then fails mid-stream |
 | _(after a tool result)_    | Returns a completion acknowledging the result (repeating your answer after `ask_user`) |
 | _(anything else)_          | Returns a canned text response                |
 
