@@ -293,17 +293,28 @@ its generation speed, and whatever the provider bills:
 ```
 
 The speed is the turn's output-token throughput: output tokens divided by the
-time spent generating them, measured from the first streamed token to the end
-of the stream, so a slow reply that waited on the network is not mistaken for
-slow generation. A turn that makes several model requests, by calling tools or
-by compacting, reports one rate weighted by output tokens, so a long answer
-counts for more than a two-token tool call. A rate the provider reports itself
-wins over the measured one.
+time spent generating them, measured from the first streamed token to the last.
+Time spent waiting for the first token — connecting, queueing, prompt
+processing — is excluded, so a slow start is not mistaken for slow generation.
+Any delay *after* the first token is included, since from that point the link and
+the model are both producing output. Output tokens include reasoning tokens, so a
+model that thinks before it answers is credited for that thinking rather than
+having its rate deflated.
+
+A turn that makes several model requests, by calling tools or by compacting,
+reports one rate weighted by output tokens, so a long answer counts for more than
+a two-token tool call. A rate the provider reports itself wins over the measured
+one.
 
 Numbers from a turn whose token counts were estimated, which happens when a
 provider sends no usage, are prefixed with `~`. The speed segment is left out
-when no rate could be derived — a turn that produced no output, or one too fast
-to time — rather than showing a misleading zero.
+when no rate could be derived — a turn that produced no output, one too fast to
+time, or one slower than 0.05 tokens per second — rather than printing a `0.0`
+that reads as a stalled model.
+
+The line is a single dim line but has no fixed width budget: with tokens, speed,
+and a cost segment it can reach about 100 columns, so a narrow terminal wraps it.
+Turning the cost off by not using a billing provider is the only way to shorten it.
 
 ### OpenCode Go
 
