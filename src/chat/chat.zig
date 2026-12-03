@@ -106,7 +106,9 @@ pub fn runTurnWithMode(
     acc.show_thinking = show_thinking;
     defer acc.deinit();
     // Record partial tokens even when an error interrupts the turn mid-stream.
-    errdefer session_stats.finalizeTurn(acc.usage, .{ .estimated = acc.usage == null });
+    // The measured window is attached here too: an error path that finalized
+    // without it would contribute tokens to the totals but never to any rate.
+    errdefer session_stats.finalizeTurn(timedUsage(acc.usage, &acc), .{ .estimated = acc.usage == null });
     const callback = acc.streamCallback();
 
     const outcome = try chat_retry.runChatWithRetry(prov, arena, request, callback, io, random, stdout_writer);
@@ -130,13 +132,7 @@ pub fn runTurnWithMode(
     }
 
     const turn_usage_estimated = acc.usage == null;
-    const turn_usage = if (acc.usage) |u| blk: {
-        // The provider's token counts are authoritative, but the decode window
-        // is ours: no provider can time what it took for the bytes to arrive.
-        var reported = u;
-        if (reported.decode_seconds == null) reported.decode_seconds = acc.decodeSeconds();
-        break :blk reported;
-    } else blk: {
+    const turn_usage = if (acc.usage) |_| timedUsage(acc.usage, &acc) else blk: {
         var estimated = usage_estimator.estimateUsage(messages.items, acc.estimatedOutputChars());
         estimated.input_tokens += tool_tokens;
         estimated.decode_seconds = acc.decodeSeconds();
@@ -211,6 +207,19 @@ pub fn runTurnWithMode(
     }
 
     return .{ .turn_complete = true, .usage = turn_usage, .usage_estimated = turn_usage_estimated };
+}
+
+/// The provider's usage with the locally measured decode window filled in when
+/// the provider gave none. The token counts are the provider's; the window is
+/// always ours, since no provider can time what it took for the bytes to
+/// arrive. A provider that reports its own rate keeps the seconds implied by
+/// it, which `RateAccumulator` prefers anyway.
+fn timedUsage(usage: ?openai.TurnUsage, acc: *OpenAiAccumulator) ?openai.TurnUsage {
+    const reported = usage orelse return null;
+    if (reported.decode_seconds != null) return reported;
+    var timed = reported;
+    timed.decode_seconds = acc.decodeSeconds();
+    return timed;
 }
 
 fn printToolCall(
@@ -822,6 +831,52 @@ test "runTurn completes an empty turn without appending a message" {
     try std.testing.expect(result.turn_complete);
     try std.testing.expect(result.usage_estimated);
     try std.testing.expectEqual(@as(usize, 1), messages.items.len);
+}
+
+test "runTurn keeps the measured window when the stream errors mid-flight" {
+    const cancel = @import("../core/cancel.zig");
+    cancel.reset();
+    defer cancel.reset();
+
+    // A provider whose stream fails after emitting output exercises the
+    // errdefer path: the tokens it streamed must still reach the rate, which
+    // needs the measured window attached before finalizing.
+    var session_stats = stats.SessionStats.init(std.testing.allocator, std.testing.io);
+    defer session_stats.deinit();
+    try session_stats.beginTurn("model-a", 10);
+    var acc = OpenAiAccumulator.init(std.testing.allocator, std.testing.io, null, &session_stats);
+    defer acc.deinit();
+
+    try acc.onEvent(.{ .content = "partial output" });
+    std.Io.sleep(std.testing.io, .{ .nanoseconds = 2 * std.time.ns_per_ms }, .awake) catch {};
+    try acc.onEvent(.{ .content = " more" });
+
+    const usage: ?openai.TurnUsage = .{ .input_tokens = 10, .output_tokens = 20 };
+    const timed = timedUsage(usage, &acc).?;
+    // Before this, the error path finalized without the window and the request
+    // contributed tokens but never seconds.
+    try std.testing.expect(timed.decode_seconds != null);
+    try std.testing.expect(timed.decode_seconds.? > 0);
+}
+
+test "timedUsage keeps a window the provider already supplied" {
+    var session_stats = stats.SessionStats.init(std.testing.allocator, std.testing.io);
+    defer session_stats.deinit();
+    try session_stats.beginTurn("model-a", 0);
+    var acc = OpenAiAccumulator.init(std.testing.allocator, std.testing.io, null, &session_stats);
+    defer acc.deinit();
+
+    const timed = timedUsage(.{ .input_tokens = 1, .output_tokens = 2, .decode_seconds = 3.5 }, &acc).?;
+    try std.testing.expectEqual(@as(f64, 3.5), timed.decode_seconds.?);
+}
+
+test "timedUsage passes null usage through" {
+    var session_stats = stats.SessionStats.init(std.testing.allocator, std.testing.io);
+    defer session_stats.deinit();
+    try session_stats.beginTurn("model-a", 0);
+    var acc = OpenAiAccumulator.init(std.testing.allocator, std.testing.io, null, &session_stats);
+    defer acc.deinit();
+    try std.testing.expectEqual(@as(?openai.TurnUsage, null), timedUsage(null, &acc));
 }
 
 test "effectiveEffort keeps an explicit level even when the chat log is on" {
