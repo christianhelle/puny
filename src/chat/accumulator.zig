@@ -167,12 +167,10 @@ pub const OpenAiAccumulator = struct {
     }
 
     /// Seconds spent decoding this request's output: the span from the first
-    /// streamed token to the end of the stream. Null when no token arrived, so
-    /// a turn that produced nothing reports no rate rather than a division by a
-    /// window that never opened. Closes the window if the provider never sent a
-    /// finish event; the first call fixes the value for every later one.
+    /// streamed token to the last. Null when no token arrived, so a turn that
+    /// produced nothing reports no rate rather than a division by a window that
+    /// never opened.
     pub fn decodeSeconds(self: *@This()) ?f64 {
-        self.closeDecodeWindow();
         const start = self.decode_start orelse return null;
         const end = self.decode_end orelse return null;
         const elapsed_ns = start.raw.durationTo(end.raw).nanoseconds;
@@ -180,10 +178,13 @@ pub const OpenAiAccumulator = struct {
         return @as(f64, @floatFromInt(elapsed_ns)) / std.time.ns_per_s;
     }
 
-    /// Close the decode window. Called once the stream is over so the measured
-    /// span ends with the last token rather than with anything printed after it.
+    /// End the decode window at the last byte of output. Called from every
+    /// delta that carries output, so the span always ends with the final token
+    /// however the stream ends: a provider that never sends `finish`, one whose
+    /// connection drops, or one that fails mid-flight all stop the clock with
+    /// the last token rather than whenever stats happens to ask for the result.
+    /// Last write wins, so the window keeps moving as output keeps arriving.
     fn closeDecodeWindow(self: *@This()) void {
-        if (self.decode_end != null) return;
         if (self.decode_start == null) return;
         self.decode_end = std.Io.Clock.Timestamp.now(self.io, .awake);
     }
@@ -203,6 +204,7 @@ pub const OpenAiAccumulator = struct {
                 if (text.len == 0) return;
                 self.has_streamed_output = true;
                 self.startDecodeWindow();
+                self.closeDecodeWindow();
                 self.recordFirstToken();
                 if (self.reasoning_shown) {
                     try self.finishReasoning();
@@ -231,9 +233,12 @@ pub const OpenAiAccumulator = struct {
             .reasoning => |text| {
                 try self.reasoning.appendSlice(self.allocator, text);
                 // Reasoning is output: it counts towards the output totals, so
-                // it opens the decode window. It does not count as the first
-                // token the user sees.
-                if (text.len > 0) self.startDecodeWindow();
+                // it opens and closes the decode window. It does not count as
+                // the first token the user sees.
+                if (text.len > 0) {
+                    self.startDecodeWindow();
+                    self.closeDecodeWindow();
+                }
                 if (self.show_thinking) {
                     self.has_streamed_output = true;
                     self.reasoning_shown = true;
@@ -263,6 +268,7 @@ pub const OpenAiAccumulator = struct {
             .tool_call_delta => |tc| {
                 self.has_streamed_output = true;
                 self.startDecodeWindow();
+                self.closeDecodeWindow();
                 self.recordFirstToken();
                 self.session_stats.addStreamingOutput(@intCast(@divFloor(tc.arguments.len, 4)), null);
                 if (self.partial_calls.getPtr(tc.index)) |partial| {
@@ -270,7 +276,6 @@ pub const OpenAiAccumulator = struct {
                 }
             },
             .finish => {
-                self.closeDecodeWindow();
                 try self.finalizeToolCalls();
             },
             .usage => |u| {
@@ -747,13 +752,32 @@ test "OpenAiAccumulator measures a decode window around the streamed content" {
 
     try acc.onEvent(.{ .content = "Hello" });
     try acc.onEvent(.{ .content = " world" });
-    // No finish event: the window is still closed on demand.
+    // No finish event: the window already closed on the last output delta,
+    // so it does not stretch to whenever stats happens to ask.
+    try std.testing.expect(acc.decode_end != null);
     const seconds = acc.decodeSeconds().?;
     // A real span: two deltas cannot land in the same instant.
     try std.testing.expect(seconds > 0);
 
-    // The first call fixes the window, so later calls agree with it.
+    // The window is fixed at the last delta, so later calls agree with it.
     try std.testing.expectEqual(seconds, acc.decodeSeconds().?);
+}
+
+test "OpenAiAccumulator stops the decode window when the stream ends without finish" {
+    cancel.reset();
+    var session_stats = stats.SessionStats.init(std.testing.allocator, std.testing.io);
+    defer session_stats.deinit();
+    try session_stats.beginTurn("model-a", 0);
+    var acc = OpenAiAccumulator.init(std.testing.allocator, std.testing.io, null, &session_stats);
+    defer acc.deinit();
+
+    try acc.onEvent(.{ .content = "done" });
+    const at_last_delta = acc.decode_end orelse return error.MissingDecodeEnd;
+
+    // Time passing after the last token must not stretch the window: a
+    // connection that drops, or a slow caller, cannot inflate the span.
+    std.Io.sleep(std.testing.io, .{ .nanoseconds = 5 * std.time.ns_per_ms }, .awake) catch {};
+    try std.testing.expectEqual(at_last_delta, acc.decode_end.?);
 }
 
 test "OpenAiAccumulator clears the decode window on retry" {
@@ -803,6 +827,8 @@ test "OpenAiAccumulator opens the decode window on reasoning before content" {
 
     try acc.onEvent(.{ .content = "answer" });
     try acc.onEvent(.{ .finish = "stop" });
+    try std.testing.expect(acc.decode_end != null);
+    // Two deltas: a real span, and the window ends at the content.
     try std.testing.expect(acc.decodeSeconds() != null);
 }
 
@@ -823,7 +849,7 @@ test "OpenAiAccumulator keeps reasoning out of time-to-first-token" {
     try std.testing.expectEqual(@as(usize, 1), session_stats.models.items[0].stats.ttft_count);
 }
 
-test "OpenAiAccumulator reports a rate for a reasoning-only reply" {
+test "OpenAiAccumulator reports no rate for a reply that spans no time" {
     cancel.reset();
     var session_stats = stats.SessionStats.init(std.testing.allocator, std.testing.io);
     defer session_stats.deinit();
@@ -831,10 +857,12 @@ test "OpenAiAccumulator reports a rate for a reasoning-only reply" {
     var acc = OpenAiAccumulator.init(std.testing.allocator, std.testing.io, null, &session_stats);
     defer acc.deinit();
 
-    // Reasoning with no content still produced output, so it still has a rate.
+    // One delta means the window opens and closes in the same instant, so
+    // there is no span to divide by. Reporting no rate beats dividing by zero
+    // or claiming an infinite speed.
     try acc.onEvent(.{ .reasoning = "thinking it over" });
     try acc.onEvent(.{ .finish = "stop" });
-    try std.testing.expect(acc.decodeSeconds() != null);
+    try std.testing.expectEqual(@as(?f64, null), acc.decodeSeconds());
 }
 
 test "OpenAiAccumulator ignores empty reasoning deltas when opening the window" {
