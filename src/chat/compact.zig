@@ -227,23 +227,26 @@ pub fn summarize(
         .tools = &.{},
         .stream = true,
     }, acc.streamCallback(), io, random, stdout_writer);
-    session_stats.finalizeTurn(acc.usage, acc.usage == null, false);
-    // The summarizer's own decode window is measured here, so attach it before
-    // building either usage value: `finalizeTurn` has already recorded what it
-    // could, and the turn's tally needs the same seconds or the summary is
-    // excluded from the rate and the turn reads slower than it was.
+    // Attach the summarizer's own decode window before the single
+    // `finalizeTurn` call: it records the request in the rate accumulator, and
+    // a second record would count this request twice, doubling its weight in
+    // the token-weighted average and leaving `rate.tokens`/`rate.seconds`
+    // meaning something other than their names.
     const measured = acc.decodeSeconds();
-    if (acc.usage) |reported| {
-        var timed = reported;
-        if (timed.decode_seconds == null) timed.decode_seconds = measured;
-        session_stats.recordRate(timed, false);
-        usage_out.* = .{ .usage = timed };
-    } else {
+    const usage_with_window: ?openai.TurnUsage = if (acc.usage) |reported| timed: {
+        var timed_usage = reported;
+        if (timed_usage.decode_seconds == null) timed_usage.decode_seconds = measured;
+        break :timed timed_usage;
+    } else timed: {
         var estimated = usage.estimateUsage(request, acc.estimatedOutputChars());
         estimated.decode_seconds = measured;
-        session_stats.recordRate(estimated, true);
-        usage_out.* = .{ .usage = estimated, .estimated = true };
-    }
+        break :timed estimated;
+    };
+    session_stats.finalizeTurn(usage_with_window, acc.usage == null, false);
+    usage_out.* = .{
+        .usage = usage_with_window,
+        .estimated = acc.usage == null,
+    };
 
     return switch (outcome) {
         .cancelled => .cancelled,
@@ -706,7 +709,7 @@ test "summarize fails on an empty reply" {
     try std.testing.expect(outcome == .failed);
 }
 
-test "summarize reports its measured decode window for the turn and stats" {
+test "summarize records the summary in the rate exactly once" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -739,9 +742,13 @@ test "summarize reports its measured decode window for the turn and stats" {
     // estimated summary with no window would be excluded from every rate.
     try std.testing.expect(summary_usage.estimated);
     try std.testing.expect(summary_usage.usage.?.decode_seconds != null);
-    // The session rate counted the summary, so /stats is not missing it.
-    try std.testing.expect(session_stats.models.items[0].stats.rate.tokens > 0);
-    try std.testing.expect(session_stats.models.items[0].stats.rate.estimated);
+
+    // Recorded once, so the accumulator's tokens are exactly the usage it
+    // reports. Recording it twice would double its weight in the average.
+    const rate = session_stats.models.items[0].stats.rate;
+    try std.testing.expect(rate.tokens > 0);
+    try std.testing.expectEqual(summary_usage.usage.?.output_tokens, rate.tokens);
+    try std.testing.expect(rate.estimated);
 }
 
 test "init prefers the command-line budget over the config file" {

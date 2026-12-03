@@ -209,14 +209,6 @@ pub const SessionStats = struct {
         self.current_turn_ttft = ttft_seconds;
     }
 
-    /// Add one request to the active model's rate accumulator. `finalizeTurn`
-    /// does this for provider-reported usage; this is for a caller that has a
-    /// usage value `finalizeTurn` could not see, such as an estimated one with
-    /// a measured decode window.
-    pub fn recordRate(self: *@This(), usage: openai.TurnUsage, estimated: bool) void {
-        self.activeModelStats().rate.add(usage, estimated);
-    }
-
     /// Reconcile the streamed estimates with authoritative provider usage and,
     /// if the turn loop iteration is complete, increment the turn counter.
     /// `estimated` says whether `usage` was derived from character counts rather
