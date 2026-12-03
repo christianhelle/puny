@@ -145,13 +145,14 @@ pub const OpenAiAccumulator = struct {
         self.lines_printed += 1;
     }
 
-    /// Open the decode window on the first delta that carries output, keeping
-    /// the earliest one. Reasoning counts as output: it occupies the same
-    /// window and is part of the output totals, so a reply that thinks before
-    /// it speaks must not have that thinking timed as if it were instant.
-    fn startDecodeWindow(self: *@This()) void {
-        if (self.decode_start != null) return;
-        self.decode_start = std.Io.Clock.Timestamp.now(self.io, .awake);
+    /// Open the decode window on the first output this event carries, and move
+    /// its end to the same instant. Both endpoints share one clock read so the
+    /// span measures output, not the work of taking it: two reads could be
+    /// separated by a scheduler pause and charge that pause to the model.
+    fn markDecode(self: *@This()) void {
+        const now = std.Io.Clock.Timestamp.now(self.io, .awake);
+        if (self.decode_start == null) self.decode_start = now;
+        self.decode_end = now;
     }
 
     /// Record time-to-first-token for visible output. Reasoning deltas open the
@@ -166,25 +167,17 @@ pub const OpenAiAccumulator = struct {
         self.session_stats.addFirstTokenTiming(elapsed_s);
     }
 
-    /// The shortest decode span worth reporting a rate for. A single-delta
-    /// reply opens and closes the window inside one clock tick (~100 ns), which
-    /// would otherwise divide by that and claim millions of tokens per second.
-    /// Reporting nothing beats reporting a measurement whose resolution is the
-    /// measurement itself.
-    const min_reported_decode_seconds = 0.000001;
-
     /// Seconds spent decoding this request's output: the span from the first
     /// streamed token to the last. Null when no token arrived, so a turn that
     /// produced nothing reports no rate rather than a division by a window that
-    /// never opened, and null when the span is too short to measure.
+    /// never opened, and null for a single-event reply, whose two endpoints are
+    /// one instant and would otherwise divide by zero.
     pub fn decodeSeconds(self: *@This()) ?f64 {
         const start = self.decode_start orelse return null;
         const end = self.decode_end orelse return null;
         const elapsed_ns = start.raw.durationTo(end.raw).nanoseconds;
         if (elapsed_ns <= 0) return null;
-        const seconds = @as(f64, @floatFromInt(elapsed_ns)) / std.time.ns_per_s;
-        if (seconds < min_reported_decode_seconds) return null;
-        return seconds;
+        return @as(f64, @floatFromInt(elapsed_ns)) / std.time.ns_per_s;
     }
 
     /// End the decode window at the last byte of output. Called from every
@@ -192,7 +185,6 @@ pub const OpenAiAccumulator = struct {
     /// however the stream ends: a provider that never sends `finish`, one whose
     /// connection drops, or one that fails mid-flight all stop the clock with
     /// the last token rather than whenever stats happens to ask for the result.
-    /// Last write wins, so the window keeps moving as output keeps arriving.
     fn closeDecodeWindow(self: *@This()) void {
         if (self.decode_start == null) return;
         self.decode_end = std.Io.Clock.Timestamp.now(self.io, .awake);
@@ -218,8 +210,7 @@ pub const OpenAiAccumulator = struct {
                 // thinking text onto a new line for every delta.
                 if (text.len == 0) return;
                 self.has_streamed_output = true;
-                self.startDecodeWindow();
-                self.closeDecodeWindow();
+                self.markDecode();
                 self.recordFirstToken();
                 if (self.reasoning_shown) {
                     try self.finishReasoning();
@@ -250,10 +241,7 @@ pub const OpenAiAccumulator = struct {
                 // Reasoning is output: it counts towards the output totals, so
                 // it opens and closes the decode window. It does not count as
                 // the first token the user sees.
-                if (text.len > 0) {
-                    self.startDecodeWindow();
-                    self.closeDecodeWindow();
-                }
+                if (text.len > 0) self.markDecode();
                 if (self.show_thinking) {
                     self.has_streamed_output = true;
                     self.reasoning_shown = true;
@@ -282,8 +270,11 @@ pub const OpenAiAccumulator = struct {
             },
             .tool_call_delta => |tc| {
                 self.has_streamed_output = true;
-                self.startDecodeWindow();
-                self.closeDecodeWindow();
+                // An empty delta carries no output, so it must not move the
+                // window's end: Anthropic forwards `partial_json` without a
+                // length check, and a trailing empty delta would stretch the
+                // span and deflate the rate.
+                if (tc.arguments.len > 0) self.markDecode();
                 self.recordFirstToken();
                 self.session_stats.addStreamingOutput(@intCast(@divFloor(tc.arguments.len, 4)), null);
                 if (self.partial_calls.getPtr(tc.index)) |partial| {
@@ -867,6 +858,42 @@ test "OpenAiAccumulator keeps reasoning out of time-to-first-token" {
 
     try acc.onEvent(.{ .content = "answer" });
     try std.testing.expectEqual(@as(usize, 1), session_stats.models.items[0].stats.ttft_count);
+}
+
+test "OpenAiAccumulator ignores an empty tool call delta when timing" {
+    cancel.reset();
+    var session_stats = stats.SessionStats.init(std.testing.allocator, std.testing.io);
+    defer session_stats.deinit();
+    try session_stats.beginTurn("model-a", 0);
+    var acc = OpenAiAccumulator.init(std.testing.allocator, std.testing.io, null, &session_stats);
+    defer acc.deinit();
+
+    try acc.onEvent(.{ .tool_call_start = .{ .index = 0, .id = "call_1", .name = "read_file" } });
+    try acc.onEvent(.{ .tool_call_delta = .{ .index = 0, .arguments = "{}" } });
+    const after_output = acc.decode_end orelse return error.MissingDecodeEnd;
+
+    // Anthropic forwards an empty `partial_json` without a length check, so an
+    // empty delta can arrive after the last real output. Moving the end to its
+    // timestamp would stretch the window and understate the rate.
+    std.Io.sleep(std.testing.io, .{ .nanoseconds = 2 * std.time.ns_per_ms }, .awake) catch {};
+    try acc.onEvent(.{ .tool_call_delta = .{ .index = 0, .arguments = "" } });
+    try std.testing.expectEqual(after_output, acc.decode_end.?);
+}
+
+test "OpenAiAccumulator times one event from a single clock read" {
+    cancel.reset();
+    var session_stats = stats.SessionStats.init(std.testing.allocator, std.testing.io);
+    defer session_stats.deinit();
+    try session_stats.beginTurn("model-a", 0);
+    var acc = OpenAiAccumulator.init(std.testing.allocator, std.testing.io, null, &session_stats);
+    defer acc.deinit();
+
+    // The first output both opens and closes the window at one instant, so a
+    // scheduler pause between two clock reads cannot be charged to the model.
+    try acc.onEvent(.{ .content = "only" });
+    try std.testing.expectEqual(acc.decode_start.?, acc.decode_end.?);
+    // No span, so no rate: it must not divide by the timer's own resolution.
+    try std.testing.expectEqual(@as(?f64, null), acc.decodeSeconds());
 }
 
 test "OpenAiAccumulator reports no rate for a reply that spans no time" {
