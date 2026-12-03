@@ -38,8 +38,9 @@ pub const OpenAiAccumulator = struct {
     /// When the first output token arrived, opening the decode window. Null
     /// until then, and again after a retry discards the failed attempt.
     decode_start: ?std.Io.Clock.Timestamp,
-    /// When the decode window closed, at the end of the stream. Null until the
-    /// stream ends.
+    /// When the decode window last saw output: the most recent output delta,
+    /// moved forward by `markDecode` as output arrives. Null until the first
+    /// output event, and again after a retry or a cancel discards the attempt.
     decode_end: ?std.Io.Clock.Timestamp,
     first_token_recorded: bool,
     has_streamed_output: bool,
@@ -167,27 +168,27 @@ pub const OpenAiAccumulator = struct {
         self.session_stats.addFirstTokenTiming(elapsed_s);
     }
 
+    /// The longest decode span trusted as a measurement. A suspend, a debugger
+    /// pause or a long scheduler descheduling between the first and last delta
+    /// produces a legitimate-looking span many minutes wide, which would deflate
+    /// the rate and then stay in `/stats` for the rest of the session. Anything
+    /// beyond this is treated as unmeasured rather than reported.
+    const max_decode_seconds = 15 * 60;
+
     /// Seconds spent decoding this request's output: the span from the first
     /// streamed token to the last. Null when no token arrived, so a turn that
     /// produced nothing reports no rate rather than a division by a window that
-    /// never opened, and null for a single-event reply, whose two endpoints are
-    /// one instant and would otherwise divide by zero.
+    /// never opened; null for a single-event reply, whose two endpoints are one
+    /// instant and would otherwise divide by zero; and null when the span is too
+    /// long to be a measurement of this machine's output at all.
     pub fn decodeSeconds(self: *@This()) ?f64 {
         const start = self.decode_start orelse return null;
         const end = self.decode_end orelse return null;
         const elapsed_ns = start.raw.durationTo(end.raw).nanoseconds;
         if (elapsed_ns <= 0) return null;
-        return @as(f64, @floatFromInt(elapsed_ns)) / std.time.ns_per_s;
-    }
-
-    /// End the decode window at the last byte of output. Called from every
-    /// delta that carries output, so the span always ends with the final token
-    /// however the stream ends: a provider that never sends `finish`, one whose
-    /// connection drops, or one that fails mid-flight all stop the clock with
-    /// the last token rather than whenever stats happens to ask for the result.
-    fn closeDecodeWindow(self: *@This()) void {
-        if (self.decode_start == null) return;
-        self.decode_end = std.Io.Clock.Timestamp.now(self.io, .awake);
+        const seconds = @as(f64, @floatFromInt(elapsed_ns)) / std.time.ns_per_s;
+        if (seconds > max_decode_seconds) return null;
+        return seconds;
     }
 
     pub fn onEvent(self: *@This(), ev: openai.StreamEvent) !void {
@@ -922,6 +923,41 @@ test "OpenAiAccumulator ignores empty reasoning deltas when opening the window" 
 
     try acc.onEvent(.{ .reasoning = "" });
     try std.testing.expectEqual(@as(?std.Io.Clock.Timestamp, null), acc.decode_start);
+}
+
+test "OpenAiAccumulator refuses a decode span too long to be a measurement" {
+    cancel.reset();
+    var session_stats = stats.SessionStats.init(std.testing.allocator, std.testing.io);
+    defer session_stats.deinit();
+    try session_stats.beginTurn("model-a", 0);
+    var acc = OpenAiAccumulator.init(std.testing.allocator, std.testing.io, null, &session_stats);
+    defer acc.deinit();
+
+    try acc.onEvent(.{ .content = "first" });
+    // Simulate a suspend or debugger pause between two deltas: the endpoints
+    // are real, but the span says nothing about this machine's speed, so it
+    // must not become a rate that sits in /stats for the rest of the session.
+    acc.decode_end = acc.decode_start.?.addDuration(.{
+        .raw = .fromNanoseconds((OpenAiAccumulator.max_decode_seconds + 1) * std.time.ns_per_s),
+        .clock = .awake,
+    });
+    try std.testing.expectEqual(@as(?f64, null), acc.decodeSeconds());
+}
+
+test "OpenAiAccumulator accepts a decode span just inside the limit" {
+    cancel.reset();
+    var session_stats = stats.SessionStats.init(std.testing.allocator, std.testing.io);
+    defer session_stats.deinit();
+    try session_stats.beginTurn("model-a", 0);
+    var acc = OpenAiAccumulator.init(std.testing.allocator, std.testing.io, null, &session_stats);
+    defer acc.deinit();
+
+    try acc.onEvent(.{ .content = "first" });
+    acc.decode_end = acc.decode_start.?.addDuration(.{
+        .raw = .fromNanoseconds(OpenAiAccumulator.max_decode_seconds * std.time.ns_per_s),
+        .clock = .awake,
+    });
+    try std.testing.expectEqual(@as(f64, @floatFromInt(OpenAiAccumulator.max_decode_seconds)), acc.decodeSeconds().?);
 }
 
 test "OpenAiAccumulator cancellation clears content and tool calls" {
