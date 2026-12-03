@@ -586,12 +586,16 @@ fn injectsTyped(oneshot: bool, cancelled: bool) bool {
     return !oneshot and !cancelled;
 }
 
-/// Token and credit totals across every model request of one agentic turn,
-/// for the footer printed when it completes.
+/// Token, credit and speed totals across every model request of one agentic
+/// turn, for the footer printed when it completes.
 const TurnTally = struct {
     input_tokens: i64 = 0,
     output_tokens: i64 = 0,
     estimated: bool = false,
+    /// Output-token throughput across the turn's requests, the compaction
+    /// summary included, so a tool-heavy turn reports one speed rather than
+    /// the last request's.
+    rate: stats.RateAccumulator = .{},
     credits: ?token_stats.AiCredits = null,
     /// A request reported no AI Credits, so `credits` is a lower bound.
     credits_missing: bool = false,
@@ -600,6 +604,7 @@ const TurnTally = struct {
         if (usage) |u| {
             self.input_tokens += u.input_tokens;
             self.output_tokens += u.output_tokens;
+            self.rate.add(u);
         }
         if (if (usage) |u| u.nano_ai_credits else null) |nano| {
             const so_far: i64 = if (self.credits) |c| c.nano else 0;
@@ -625,6 +630,7 @@ const TurnTally = struct {
             self.output_tokens,
             self.estimated,
             ctx.session_stats.totalTokens(),
+            self.rate.tokensPerSecond(),
             self.credits,
             session_credits,
             turn_usd,
@@ -1480,6 +1486,31 @@ test "TurnTally sums tokens and credits across requests" {
     try std.testing.expect(tally.estimated);
     try std.testing.expectEqual(@as(i64, 9), tally.credits.?.nano);
     try std.testing.expect(!tally.credits_missing);
+}
+
+test "TurnTally weights the turn's speed by output tokens" {
+    var tally: TurnTally = .{};
+    // A 2-token tool call at 1000 tok/s, then a 500-token answer at 50 tok/s.
+    tally.add(.{ .input_tokens = 10, .output_tokens = 2, .tokens_per_second = 1000.0 }, false);
+    tally.add(.{ .input_tokens = 10, .output_tokens = 500, .tokens_per_second = 50.0 }, true);
+    // A mean would read 525; the weighted rate is where the tokens went.
+    try std.testing.expectApproxEqAbs(@as(f64, 50.2), tally.rate.tokensPerSecond().?, 0.1);
+}
+
+test "TurnTally reports no speed when no request reported timing" {
+    var tally: TurnTally = .{};
+    tally.add(.{ .input_tokens = 10, .output_tokens = 500 }, false);
+    tally.add(null, false);
+    try std.testing.expectEqual(@as(?f64, null), tally.rate.tokensPerSecond());
+}
+
+test "TurnTally includes a compaction summary in the turn's speed" {
+    var tally: TurnTally = .{};
+    tally.add(.{ .input_tokens = 10, .output_tokens = 100, .decode_seconds = 2.0 }, false);
+    // The summary is real generation the user waited for.
+    tally.add(.{ .input_tokens = 10, .output_tokens = 300, .decode_seconds = 2.0 }, false);
+    // 400 tokens over 4 seconds.
+    try std.testing.expectApproxEqAbs(@as(f64, 100.0), tally.rate.tokensPerSecond().?, 0.001);
 }
 
 test "TurnTally marks credits partial when a request reports none" {
