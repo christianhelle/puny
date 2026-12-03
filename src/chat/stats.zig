@@ -5,6 +5,18 @@ const pricing = @import("../providers/pricing.zig");
 const token_stats = @import("../tui/token_stats.zig");
 const openai = @import("../providers/openai.zig");
 
+/// The slowest rate worth printing. Below this a one-decimal figure reads
+/// `0.0`, which looks like a stalled model rather than a slow one, so the
+/// segment is left out instead. Exported so the footer, `/stats` and their
+/// docs cannot drift apart on the number.
+pub const min_reportable_tps = 0.05;
+
+/// Whether `tps` is worth printing: finite and slow enough to still show a
+/// non-zero digit at one decimal place.
+pub fn reportableRate(tps: f64) bool {
+    return std.math.isFinite(tps) and tps >= min_reportable_tps;
+}
+
 /// Output-token throughput, weighted by tokens rather than by request.
 ///
 /// Rates are summed as `tokens / seconds` pairs so one long answer outweighs a
@@ -18,6 +30,11 @@ pub const RateAccumulator = struct {
     tokens: i64 = 0,
     /// Decode seconds summed over the same requests.
     seconds: f64 = 0,
+    /// Output tokens across every request that produced any, countable or not.
+    /// Compared with `tokens` it says how much of the model's output the rate
+    /// actually covers, which `tokens`/`seconds` alone cannot: a rate built
+    /// from one of three requests looks exactly like a complete one.
+    seen_tokens: i64 = 0,
     /// Whether some counted request contributed an estimated token count rather
     /// than a provider-reported one. The rate is a ratio of that numerator to a
     /// real clock reading, so once mixed the figure can never be separated
@@ -27,6 +44,7 @@ pub const RateAccumulator = struct {
     pub fn add(self: *@This(), usage: openai.TurnUsage, estimated: bool) void {
         const tokens = usage.output_tokens;
         if (tokens <= 0) return;
+        self.seen_tokens += tokens;
 
         const seconds = decodeSecondsFor(usage) orelse return;
         if (!std.math.isFinite(seconds) or seconds <= 0) return;
@@ -34,6 +52,13 @@ pub const RateAccumulator = struct {
         self.tokens += tokens;
         self.seconds += seconds;
         self.estimated = self.estimated or estimated;
+    }
+
+    /// Whether the rate covers every request that produced output. When it does
+    /// not, the figure describes only part of the output and the caller must
+    /// say so rather than presenting it as the model's speed.
+    pub fn coversAllOutput(self: *const @This()) bool {
+        return self.tokens >= self.seen_tokens;
     }
 
     /// The weighted rate, or null when nothing countable was added.
@@ -414,11 +439,20 @@ pub const SessionStats = struct {
                 }
             }
             if (stats.rate.tokensPerSecond()) |tps| {
-                // The footer omits a rate that rounds to 0.0, so do the same
-                // here rather than reporting a stalled-looking number.
-                if (tps >= 0.05) {
+                var coverage_buf: [24]u8 = undefined;
+                if (token_stats.reportableRate(tps)) {
                     const tilde = if (stats.rate.estimated) "~" else "";
-                    try writer.print("  Avg tokens/sec:      {s}{d:.1}\n", .{ tilde, tps });
+                    // A rate covering only some requests describes part of the
+                    // output, so say which part rather than implying the whole.
+                    if (stats.rate.coversAllOutput()) {
+                        try writer.print("  Avg tokens/sec:      {s}{d:.1}\n", .{ tilde, tps });
+                    } else {
+                        try writer.print("  Avg tokens/sec:      {s}{d:.1} ({s} of output)\n", .{
+                            tilde,
+                            tps,
+                            token_stats.formatTokens(&coverage_buf, stats.rate.tokens),
+                        });
+                    }
                 }
             }
             if (stats.ttft_count > 0) {
@@ -598,6 +632,62 @@ test "SessionStats.print omits a rate that would round to 0.0" {
     try stats.print(std.testing.io, &output.writer);
 
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "Avg tokens/sec") == null);
+}
+
+test "RateAccumulator knows when it covers only part of the output" {
+    var rate: RateAccumulator = .{};
+    // A timed request and an untimed one: the rate describes only the first.
+    rate.add(.{ .input_tokens = 0, .output_tokens = 100, .decode_seconds = 2.0 }, false);
+    rate.add(.{ .input_tokens = 0, .output_tokens = 300 }, false);
+
+    try std.testing.expectEqual(@as(i64, 100), rate.tokens);
+    try std.testing.expectEqual(@as(i64, 400), rate.seen_tokens);
+    try std.testing.expect(!rate.coversAllOutput());
+}
+
+test "RateAccumulator covers all output when every request was timed" {
+    var rate: RateAccumulator = .{};
+    rate.add(.{ .input_tokens = 0, .output_tokens = 100, .decode_seconds = 2.0 }, false);
+    rate.add(.{ .input_tokens = 0, .output_tokens = 300, .decode_seconds = 4.0 }, false);
+
+    try std.testing.expectEqual(@as(i64, 400), rate.tokens);
+    try std.testing.expect(rate.coversAllOutput());
+}
+
+test "RateAccumulator ignores requests that produced no output when measuring coverage" {
+    var rate: RateAccumulator = .{};
+    rate.add(.{ .input_tokens = 10, .output_tokens = 0, .decode_seconds = 1.0 }, false);
+    rate.add(.{ .input_tokens = 0, .output_tokens = 100, .decode_seconds = 2.0 }, false);
+    // A request with nothing to say does not make the rate partial.
+    try std.testing.expectEqual(@as(i64, 100), rate.seen_tokens);
+    try std.testing.expect(rate.coversAllOutput());
+}
+
+test "reportableRate rejects rates that would print as zero" {
+    try std.testing.expect(!reportableRate(0));
+    try std.testing.expect(!reportableRate(0.049));
+    try std.testing.expect(!reportableRate(-1));
+    try std.testing.expect(!reportableRate(std.math.inf(f64)));
+    try std.testing.expect(!reportableRate(std.math.nan(f64)));
+    try std.testing.expect(reportableRate(min_reportable_tps));
+    try std.testing.expect(reportableRate(42.0));
+}
+
+test "SessionStats.print says when the rate covers only part of the output" {
+    var stats = SessionStats.init(std.testing.allocator, std.testing.io);
+    defer stats.deinit();
+    try stats.beginTurn("model-a", 10);
+    stats.finalizeTurn(.{ .input_tokens = 10, .output_tokens = 500, .decode_seconds = 2.0 }, false, false);
+    // This request reported tokens but no timing, so the rate describes only
+    // the first request's tokens.
+    try stats.beginTurn("model-a", 10);
+    stats.finalizeTurn(.{ .input_tokens = 10, .output_tokens = 500 }, false, true);
+
+    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer output.deinit();
+    try stats.print(std.testing.io, &output.writer);
+
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "Avg tokens/sec:      250.0 (500 of output)\n") != null);
 }
 
 test "SessionStats begins turn with input tokens" {

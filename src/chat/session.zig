@@ -632,6 +632,7 @@ const TurnTally = struct {
             ctx.session_stats.totalTokens(),
             self.rate.tokensPerSecond(),
             self.rate.estimated,
+            !self.rate.coversAllOutput(),
             self.credits,
             session_credits,
             turn_usd,
