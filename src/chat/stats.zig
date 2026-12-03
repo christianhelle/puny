@@ -5,6 +5,51 @@ const pricing = @import("../providers/pricing.zig");
 const token_stats = @import("../tui/token_stats.zig");
 const openai = @import("../providers/openai.zig");
 
+/// Output-token throughput, weighted by tokens rather than by request.
+///
+/// Rates are summed as `tokens / seconds` pairs so one long answer outweighs a
+/// two-token tool call, which a plain mean of per-request rates would not do.
+/// The provider's own `tokens_per_second` wins when it reports one, because it
+/// times generation server-side; otherwise the locally measured decode window
+/// is used. A request that produced no output, or whose seconds are unknown or
+/// non-positive, is left out instead of being counted as zero.
+pub const RateAccumulator = struct {
+    /// Output tokens summed over the countable requests.
+    tokens: i64 = 0,
+    /// Decode seconds summed over the same requests.
+    seconds: f64 = 0,
+
+    pub fn add(self: *@This(), usage: openai.TurnUsage) void {
+        const tokens = usage.output_tokens;
+        if (tokens <= 0) return;
+
+        const seconds = decodeSecondsFor(usage) orelse return;
+        if (!std.math.isFinite(seconds) or seconds <= 0) return;
+
+        self.tokens += tokens;
+        self.seconds += seconds;
+    }
+
+    /// The weighted rate, or null when nothing countable was added.
+    pub fn tokensPerSecond(self: *const @This()) ?f64 {
+        if (self.tokens <= 0) return null;
+        if (!std.math.isFinite(self.seconds) or self.seconds <= 0) return null;
+        return @as(f64, @floatFromInt(self.tokens)) / self.seconds;
+    }
+};
+
+/// How long the request spent decoding its output. A provider-reported rate
+/// implies the seconds it took, which is what lets both sources feed the same
+/// accumulator.
+fn decodeSecondsFor(usage: openai.TurnUsage) ?f64 {
+    if (usage.tokens_per_second) |rate| {
+        if (std.math.isFinite(rate) and rate > 0) {
+            return @as(f64, @floatFromInt(usage.output_tokens)) / rate;
+        }
+    }
+    return usage.decode_seconds;
+}
+
 pub const PerModelStats = struct {
     turn_count: usize = 0,
     /// Model calls made, several per turn when the model uses tools.
@@ -390,6 +435,61 @@ pub const SessionStats = struct {
         try writer.flush();
     }
 };
+
+test "RateAccumulator weights a long answer over a tiny fast request" {
+    var rate: RateAccumulator = .{};
+    // A 2-token tool call at 1000 tok/s...
+    rate.add(.{ .input_tokens = 0, .output_tokens = 2, .tokens_per_second = 1000.0 });
+    // ...and a 500-token answer at 50 tok/s.
+    rate.add(.{ .input_tokens = 0, .output_tokens = 500, .tokens_per_second = 50.0 });
+
+    // A plain mean would say 525 tok/s; the weighted rate is close to the
+    // answer's 50, because that is where the tokens went.
+    const tps = rate.tokensPerSecond().?;
+    try std.testing.expectApproxEqAbs(@as(f64, 50.2), tps, 0.1);
+}
+
+test "RateAccumulator prefers the provider-reported rate over the local window" {
+    var rate: RateAccumulator = .{};
+    rate.add(.{ .input_tokens = 0, .output_tokens = 100, .tokens_per_second = 50.0, .decode_seconds = 2.0 });
+    try std.testing.expectApproxEqAbs(@as(f64, 50.0), rate.tokensPerSecond().?, 0.001);
+    // 100 tokens at 50 tok/s implies 2 seconds of decoding.
+    try std.testing.expectApproxEqAbs(@as(f64, 2.0), rate.seconds, 0.001);
+}
+
+test "RateAccumulator falls back to the local window" {
+    var rate: RateAccumulator = .{};
+    rate.add(.{ .input_tokens = 0, .output_tokens = 200, .decode_seconds = 4.0 });
+    try std.testing.expectApproxEqAbs(@as(f64, 50.0), rate.tokensPerSecond().?, 0.001);
+}
+
+test "RateAccumulator ignores a provider rate of zero" {
+    var rate: RateAccumulator = .{};
+    rate.add(.{ .input_tokens = 0, .output_tokens = 100, .tokens_per_second = 0, .decode_seconds = 2.0 });
+    // A zero rate is not a measurement, so the local window decides.
+    try std.testing.expectApproxEqAbs(@as(f64, 50.0), rate.tokensPerSecond().?, 0.001);
+}
+
+test "RateAccumulator skips requests with no output or no timing" {
+    var rate: RateAccumulator = .{};
+    rate.add(.{ .input_tokens = 10, .output_tokens = 0, .decode_seconds = 1.0 });
+    rate.add(.{ .input_tokens = 10, .output_tokens = 5 });
+    rate.add(.{ .input_tokens = 10, .output_tokens = 5, .decode_seconds = 0 });
+    try std.testing.expectEqual(@as(i64, 0), rate.tokens);
+    try std.testing.expectEqual(@as(?f64, null), rate.tokensPerSecond());
+}
+
+test "RateAccumulator treats a negative provider rate as absent" {
+    var rate: RateAccumulator = .{};
+    rate.add(.{ .input_tokens = 0, .output_tokens = 100, .tokens_per_second = -1, .decode_seconds = 2.0 });
+    try std.testing.expectEqual(@as(i64, 100), rate.tokens);
+    try std.testing.expectApproxEqAbs(@as(f64, 50.0), rate.tokensPerSecond().?, 0.001);
+}
+
+test "RateAccumulator reports no rate for an empty accumulator" {
+    const rate: RateAccumulator = .{};
+    try std.testing.expectEqual(@as(?f64, null), rate.tokensPerSecond());
+}
 
 test "SessionStats begins turn with input tokens" {
     var stats = SessionStats.init(std.testing.allocator, std.testing.io);
