@@ -5,18 +5,6 @@ const pricing = @import("../providers/pricing.zig");
 const token_stats = @import("../tui/token_stats.zig");
 const openai = @import("../providers/openai.zig");
 
-/// The slowest rate worth printing. Below this a one-decimal figure reads
-/// `0.0`, which looks like a stalled model rather than a slow one, so the
-/// segment is left out instead. Exported so the footer, `/stats` and their
-/// docs cannot drift apart on the number.
-pub const min_reportable_tps = 0.05;
-
-/// Whether `tps` is worth printing: finite and slow enough to still show a
-/// non-zero digit at one decimal place.
-pub fn reportableRate(tps: f64) bool {
-    return std.math.isFinite(tps) and tps >= min_reportable_tps;
-}
-
 /// Output-token throughput, weighted by tokens rather than by request.
 ///
 /// Rates are summed as `tokens / seconds` pairs so one long answer outweighs a
@@ -664,13 +652,13 @@ test "RateAccumulator ignores requests that produced no output when measuring co
 }
 
 test "reportableRate rejects rates that would print as zero" {
-    try std.testing.expect(!reportableRate(0));
-    try std.testing.expect(!reportableRate(0.049));
-    try std.testing.expect(!reportableRate(-1));
-    try std.testing.expect(!reportableRate(std.math.inf(f64)));
-    try std.testing.expect(!reportableRate(std.math.nan(f64)));
-    try std.testing.expect(reportableRate(min_reportable_tps));
-    try std.testing.expect(reportableRate(42.0));
+    try std.testing.expect(!token_stats.reportableRate(0));
+    try std.testing.expect(!token_stats.reportableRate(0.049));
+    try std.testing.expect(!token_stats.reportableRate(-1));
+    try std.testing.expect(!token_stats.reportableRate(std.math.inf(f64)));
+    try std.testing.expect(!token_stats.reportableRate(std.math.nan(f64)));
+    try std.testing.expect(token_stats.reportableRate(token_stats.min_reportable_tps));
+    try std.testing.expect(token_stats.reportableRate(42.0));
 }
 
 test "SessionStats.print says when the rate covers only part of the output" {
