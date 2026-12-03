@@ -3,6 +3,7 @@
 ## [Unreleased Changes]
 
 ### Features
+- Fix rate accuracy and footer width follow-ups from #255 ([#256](https://github.com/christianhelle/puny/pull/256)) ([@christianhelle](https://github.com/christianhelle/))
 - Show average tokens per second on the token footer line ([#255](https://github.com/christianhelle/puny/pull/255)) ([@christianhelle](https://github.com/christianhelle/))
 - Improve startup time ([#253](https://github.com/christianhelle/puny/pull/253)) ([@christianhelle](https://github.com/christianhelle/))
 - Remove the /review and /orchestrate commands ([#252](https://github.com/christianhelle/puny/pull/252)) ([@christianhelle](https://github.com/christianhelle/))
