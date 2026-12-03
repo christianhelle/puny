@@ -557,6 +557,26 @@ test "SessionStats.print leaves a reported rate unmarked" {
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "Avg tokens/sec:      250.0\n") != null);
 }
 
+test "RateAccumulator counts reasoning tokens inside the output total" {
+    var rate: RateAccumulator = .{};
+    // Adapter contract: `output_tokens` is the provider's completion total and
+    // already includes reasoning, with `reasoning_output_tokens` a subset of it.
+    // Every adapter follows this (see the OpenAI `completion_tokens` mapping and
+    // `finalizeTurn`, which subtracts reasoning to report plain output). If one
+    // ever reported reasoning outside `output_tokens`, a reasoning model's rate
+    // would be deflated by exactly its thinking fraction, so this test pins the
+    // convention: 100 output of which 60 is reasoning must count as 100, not 40.
+    rate.add(.{
+        .input_tokens = 0,
+        .output_tokens = 100,
+        .reasoning_output_tokens = 60,
+        .decode_seconds = 2.0,
+    }, false);
+
+    try std.testing.expectEqual(@as(i64, 100), rate.tokens);
+    try std.testing.expectApproxEqAbs(@as(f64, 50.0), rate.tokensPerSecond().?, 0.001);
+}
+
 test "RateAccumulator stays marked once any request was estimated" {
     var rate: RateAccumulator = .{};
     rate.add(.{ .input_tokens = 0, .output_tokens = 100, .decode_seconds = 2.0 }, false);
