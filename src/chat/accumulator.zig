@@ -145,11 +145,22 @@ pub const OpenAiAccumulator = struct {
         self.lines_printed += 1;
     }
 
+    /// Open the decode window on the first delta that carries output, keeping
+    /// the earliest one. Reasoning counts as output: it occupies the same
+    /// window and is part of the output totals, so a reply that thinks before
+    /// it speaks must not have that thinking timed as if it were instant.
+    fn startDecodeWindow(self: *@This()) void {
+        if (self.decode_start != null) return;
+        self.decode_start = std.Io.Clock.Timestamp.now(self.io, .awake);
+    }
+
+    /// Record time-to-first-token for visible output. Reasoning deltas open the
+    /// decode window without recording it, since TTFT measures how long the user
+    /// waits for something to appear.
     fn recordFirstToken(self: *@This()) void {
         if (self.first_token_recorded) return;
         self.first_token_recorded = true;
         const now = std.Io.Clock.Timestamp.now(self.io, .awake);
-        self.decode_start = now;
         const elapsed_ns = self.turn_start.raw.durationTo(now.raw).nanoseconds;
         const elapsed_s = @as(f64, @floatFromInt(elapsed_ns)) / std.time.ns_per_s;
         self.session_stats.addFirstTokenTiming(elapsed_s);
@@ -191,6 +202,7 @@ pub const OpenAiAccumulator = struct {
                 // thinking text onto a new line for every delta.
                 if (text.len == 0) return;
                 self.has_streamed_output = true;
+                self.startDecodeWindow();
                 self.recordFirstToken();
                 if (self.reasoning_shown) {
                     try self.finishReasoning();
@@ -218,6 +230,10 @@ pub const OpenAiAccumulator = struct {
             },
             .reasoning => |text| {
                 try self.reasoning.appendSlice(self.allocator, text);
+                // Reasoning is output: it counts towards the output totals, so
+                // it opens the decode window. It does not count as the first
+                // token the user sees.
+                if (text.len > 0) self.startDecodeWindow();
                 if (self.show_thinking) {
                     self.has_streamed_output = true;
                     self.reasoning_shown = true;
@@ -246,6 +262,7 @@ pub const OpenAiAccumulator = struct {
             },
             .tool_call_delta => |tc| {
                 self.has_streamed_output = true;
+                self.startDecodeWindow();
                 self.recordFirstToken();
                 self.session_stats.addStreamingOutput(@intCast(@divFloor(tc.arguments.len, 4)), null);
                 if (self.partial_calls.getPtr(tc.index)) |partial| {
@@ -766,6 +783,68 @@ test "OpenAiAccumulator decode window ignores tool call arguments" {
     try std.testing.expectEqual(@as(?f64, null), acc.decodeSeconds());
     try acc.onEvent(.{ .tool_call_delta = .{ .index = 0, .arguments = "{}" } });
     try std.testing.expect(acc.decodeSeconds() != null);
+}
+
+test "OpenAiAccumulator opens the decode window on reasoning before content" {
+    cancel.reset();
+    var session_stats = stats.SessionStats.init(std.testing.allocator, std.testing.io);
+    defer session_stats.deinit();
+    try session_stats.beginTurn("model-a", 0);
+    var acc = OpenAiAccumulator.init(std.testing.allocator, std.testing.io, null, &session_stats);
+    defer acc.deinit();
+
+    // Reasoning is output, so it must open the window. Before this, a reply
+    // that thought for ten seconds and spoke for one reported a one-second
+    // window, inflating the rate tenfold.
+    try acc.onEvent(.{ .reasoning = "thinking" });
+    try std.testing.expect(acc.decode_start != null);
+
+    try acc.onEvent(.{ .content = "answer" });
+    try acc.onEvent(.{ .finish = "stop" });
+    try std.testing.expect(acc.decodeSeconds() != null);
+}
+
+test "OpenAiAccumulator keeps reasoning out of time-to-first-token" {
+    cancel.reset();
+    var session_stats = stats.SessionStats.init(std.testing.allocator, std.testing.io);
+    defer session_stats.deinit();
+    try session_stats.beginTurn("model-a", 0);
+    var acc = OpenAiAccumulator.init(std.testing.allocator, std.testing.io, null, &session_stats);
+    defer acc.deinit();
+
+    // TTFT measures how long the user waits for visible output, so reasoning
+    // opens the decode window without recording it.
+    try acc.onEvent(.{ .reasoning = "thinking" });
+    try std.testing.expectEqual(@as(usize, 0), session_stats.models.items[0].stats.ttft_count);
+
+    try acc.onEvent(.{ .content = "answer" });
+    try std.testing.expectEqual(@as(usize, 1), session_stats.models.items[0].stats.ttft_count);
+}
+
+test "OpenAiAccumulator reports a rate for a reasoning-only reply" {
+    cancel.reset();
+    var session_stats = stats.SessionStats.init(std.testing.allocator, std.testing.io);
+    defer session_stats.deinit();
+    try session_stats.beginTurn("model-a", 0);
+    var acc = OpenAiAccumulator.init(std.testing.allocator, std.testing.io, null, &session_stats);
+    defer acc.deinit();
+
+    // Reasoning with no content still produced output, so it still has a rate.
+    try acc.onEvent(.{ .reasoning = "thinking it over" });
+    try acc.onEvent(.{ .finish = "stop" });
+    try std.testing.expect(acc.decodeSeconds() != null);
+}
+
+test "OpenAiAccumulator ignores empty reasoning deltas when opening the window" {
+    cancel.reset();
+    var session_stats = stats.SessionStats.init(std.testing.allocator, std.testing.io);
+    defer session_stats.deinit();
+    try session_stats.beginTurn("model-a", 0);
+    var acc = OpenAiAccumulator.init(std.testing.allocator, std.testing.io, null, &session_stats);
+    defer acc.deinit();
+
+    try acc.onEvent(.{ .reasoning = "" });
+    try std.testing.expectEqual(@as(?std.Io.Clock.Timestamp, null), acc.decode_start);
 }
 
 test "OpenAiAccumulator cancellation clears content and tool calls" {
