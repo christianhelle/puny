@@ -19,6 +19,10 @@ pub const TurnUsage = struct {
     /// the provider reports writes apart from reads.
     cache_write_input_tokens: ?i64 = null,
     tokens_per_second: ?f64 = null,
+    /// Seconds spent generating this request's output, measured locally from
+    /// the first streamed token to the end of the stream. Providers that
+    /// report `tokens_per_second` themselves leave it unset.
+    decode_seconds: ?f64 = null,
     time_to_first_token_seconds: ?f64 = null,
     /// AI Credits GitHub Copilot billed for this request, in the billionths
     /// of a credit it reports them in. Kept whole so sums round exactly.

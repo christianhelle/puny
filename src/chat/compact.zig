@@ -227,11 +227,23 @@ pub fn summarize(
         .tools = &.{},
         .stream = true,
     }, acc.streamCallback(), io, random, stdout_writer);
-    session_stats.finalizeTurn(acc.usage, false);
-    usage_out.* = if (acc.usage) |reported|
-        .{ .usage = reported }
-    else
-        .{ .usage = usage.estimateUsage(request, acc.estimatedOutputChars()), .estimated = true };
+    session_stats.finalizeTurn(acc.usage, acc.usage == null, false);
+    // The summarizer's own decode window is measured here, so attach it before
+    // building either usage value: `finalizeTurn` has already recorded what it
+    // could, and the turn's tally needs the same seconds or the summary is
+    // excluded from the rate and the turn reads slower than it was.
+    const measured = acc.decodeSeconds();
+    if (acc.usage) |reported| {
+        var timed = reported;
+        if (timed.decode_seconds == null) timed.decode_seconds = measured;
+        session_stats.recordRate(timed, false);
+        usage_out.* = .{ .usage = timed };
+    } else {
+        var estimated = usage.estimateUsage(request, acc.estimatedOutputChars());
+        estimated.decode_seconds = measured;
+        session_stats.recordRate(estimated, true);
+        usage_out.* = .{ .usage = estimated, .estimated = true };
+    }
 
     return switch (outcome) {
         .cancelled => .cancelled,
@@ -692,6 +704,44 @@ test "summarize fails on an empty reply" {
     const outcome = try runSummarizeForTest(arena_state.allocator(), &request);
 
     try std.testing.expect(outcome == .failed);
+}
+
+test "summarize reports its measured decode window for the turn and stats" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const mock = @import("../providers/mock.zig");
+    var prov = provider.Provider{ .mock = mock.MockClient.init(std.testing.allocator, std.testing.io) };
+    defer prov.deinit();
+    var output = std.Io.Writer.Allocating.init(arena);
+    var session_stats = stats.SessionStats.init(arena, std.testing.io);
+    var random_source: std.Random.IoSource = .{ .io = std.testing.io };
+    var summary_usage: SummaryUsage = .{};
+
+    // The mock reports no `tokens_per_second`, so only the measured window can
+    // supply the seconds. Without it the summary is excluded from every rate.
+    const request = [_]openai.Message{ .{ .system = prompts.compact }, .{ .user = "say slow" } };
+    const outcome = try summarize(
+        &prov,
+        arena,
+        std.testing.io,
+        random_source.interface(),
+        &output.writer,
+        &session_stats,
+        "mock-model",
+        &request,
+        &summary_usage,
+    );
+    try std.testing.expect(outcome == .ok);
+
+    // The mock reports no usage, so the token count is estimated. The measured
+    // window still supplies real seconds, which is the case that matters: an
+    // estimated summary with no window would be excluded from every rate.
+    try std.testing.expect(summary_usage.estimated);
+    try std.testing.expect(summary_usage.usage.?.decode_seconds != null);
+    // The session rate counted the summary, so /stats is not missing it.
+    try std.testing.expect(session_stats.models.items[0].stats.rate.tokens > 0);
+    try std.testing.expect(session_stats.models.items[0].stats.rate.estimated);
 }
 
 test "init prefers the command-line budget over the config file" {
