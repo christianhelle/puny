@@ -130,9 +130,16 @@ pub fn runTurnWithMode(
     }
 
     const turn_usage_estimated = acc.usage == null;
-    const turn_usage = if (acc.usage) |u| u else blk: {
+    const turn_usage = if (acc.usage) |u| blk: {
+        // The provider's token counts are authoritative, but the decode window
+        // is ours: no provider can time what it took for the bytes to arrive.
+        var reported = u;
+        if (reported.decode_seconds == null) reported.decode_seconds = acc.decodeSeconds();
+        break :blk reported;
+    } else blk: {
         var estimated = usage_estimator.estimateUsage(messages.items, acc.estimatedOutputChars());
         estimated.input_tokens += tool_tokens;
+        estimated.decode_seconds = acc.decodeSeconds();
         break :blk estimated;
     };
 
@@ -493,6 +500,65 @@ test "executeTool enforces mode allowlist" {
         .planning,
     );
     try std.testing.expectEqualStrings("Unknown tool: execute_shell", shell_in_planning);
+}
+
+test "runTurn reports a decode window alongside provider usage" {
+    const mock = @import("../providers/mock.zig");
+    var prov = provider.Provider{ .mock = mock.MockClient.init(std.testing.allocator, std.testing.io) };
+    defer prov.deinit();
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer output.deinit();
+
+    var session_stats = stats.SessionStats.init(std.testing.allocator, std.testing.io);
+    defer session_stats.deinit();
+
+    var random_source: std.Random.IoSource = .{ .io = std.testing.io };
+    const random = random_source.interface();
+
+    var messages = std.ArrayList(openai.Message).empty;
+    defer messages.deinit(arena);
+    try messages.append(arena, .{ .user = "usage stats" });
+
+    const result = try runTurn(&prov, arena, std.testing.io, &output.writer, &session_stats, false, random, "mock-model", null, &messages, &.{}, null, null);
+
+    try std.testing.expect(result.turn_complete);
+    const seconds = result.usage.?.decode_seconds orelse return error.MissingDecodeSeconds;
+    try std.testing.expect(seconds >= 0);
+}
+
+test "runTurn reports a decode window when usage had to be estimated" {
+    const mock = @import("../providers/mock.zig");
+    var prov = provider.Provider{ .mock = mock.MockClient.init(std.testing.allocator, std.testing.io) };
+    defer prov.deinit();
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer output.deinit();
+
+    var session_stats = stats.SessionStats.init(std.testing.allocator, std.testing.io);
+    defer session_stats.deinit();
+
+    var random_source: std.Random.IoSource = .{ .io = std.testing.io };
+    const random = random_source.interface();
+
+    var messages = std.ArrayList(openai.Message).empty;
+    defer messages.deinit(arena);
+    try messages.append(arena, .{ .user = "say fast" });
+
+    const result = try runTurn(&prov, arena, std.testing.io, &output.writer, &session_stats, false, random, "mock-model", null, &messages, &.{}, null, null);
+
+    try std.testing.expect(result.turn_complete);
+    try std.testing.expect(result.usage_estimated);
+    // The window is real even though the token counts are not.
+    try std.testing.expect(result.usage.?.decode_seconds != null);
 }
 
 test "runTurn completes a content turn against the mock provider" {
