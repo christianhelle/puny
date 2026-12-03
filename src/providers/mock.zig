@@ -52,6 +52,9 @@ pub const MockKeyword = enum {
     table,
     /// Generate complex markdown with headings, code blocks, lists, blockquotes, etc.
     markdown,
+    /// Stream a little content and usage, then fail as a dropped connection
+    /// would, so a failed request has tokens and a measured window.
+    drop,
     /// Stream a large amount of reasoning output before the final content, to
     /// verify --show-thinking rendering.
     reasoning,
@@ -255,6 +258,11 @@ pub const MockClient = struct {
             return respondWithPartial(callback, speed, self.io);
         }
 
+        // Check for drop mode
+        if (isKeyword(last_content, .drop)) {
+            return respondWithDrop(callback, speed, self.io);
+        }
+
         // Check for usage mode
         if (isKeyword(last_content, .usage)) {
             return respondWithUsage(callback, last_content, speed, self.io);
@@ -350,6 +358,7 @@ fn keywordToString(kw: MockKeyword) []const u8 {
         .choice => "choice",
         .table => "table",
         .markdown => "markdown",
+        .drop => "drop",
         .reasoning => "reasoning",
     };
 }
@@ -376,6 +385,7 @@ fn keywordHelp(kw: MockKeyword) []const u8 {
         .choice => "Asks a multiple-choice question with the `ask_user` tool",
         .table => "Renders a markdown table",
         .markdown => "Renders complex markdown: headings, code, lists, quotes",
+        .drop => "Streams output and usage, then fails like a dropped connection",
         .reasoning => "Streams reasoning output before the answer (see `--show-thinking`)",
     };
 }
@@ -565,6 +575,20 @@ fn respondWithPartial(callback: openai.StreamCallback, speed: MockSpeed, io: std
     }
     // null finish_reason = no finish event (simulates a hanging stream)
     try callback.emit(.{ .finish = null });
+}
+
+/// Streams content and usage, then fails the way a dropped connection does
+/// after the provider has already reported what it charged for. A failed
+/// request that carries usage still has tokens to account for.
+fn respondWithDrop(callback: openai.StreamCallback, speed: MockSpeed, io: std.Io) !void {
+    try callback.emit(.{ .content = "This response will fail mid-stream.\n\n" });
+    try emitDelay(speed, io);
+    try callback.emit(.{ .content = "The tokens already sent still count." });
+    try emitDelay(speed, io);
+    try callback.emit(.{ .usage = .{ .input_tokens = 24, .output_tokens = 156 } });
+    // A non-retryable failure, so the retry loop reports it straight away
+    // instead of resetting the accumulator on another attempt.
+    return error.ResponseError;
 }
 
 fn respondWithUsage(callback: openai.StreamCallback, user_message: []const u8, speed: MockSpeed, io: std.Io) !void {
