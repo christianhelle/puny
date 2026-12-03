@@ -624,20 +624,19 @@ const TurnTally = struct {
         const session_usd = if (stats_now.billsUsd()) stats_now.totalUsd() else null;
         const turn_usd = if (stats_now.billsUsd()) stats_now.turnUsd() else null;
         if (self.credits) |*c| c.partial = self.credits_missing;
-        try token_stats.printTokenFooter(
-            ctx.stdout_writer,
-            self.input_tokens,
-            self.output_tokens,
-            self.estimated,
-            ctx.session_stats.totalTokens(),
-            self.rate.tokensPerSecond(),
-            self.rate.estimated,
-            !self.rate.coversAllOutput(),
-            self.credits,
-            session_credits,
-            turn_usd,
-            session_usd,
-        );
+        try token_stats.printTokenFooter(ctx.stdout_writer, .{
+            .turn_in = self.input_tokens,
+            .turn_out = self.output_tokens,
+            .turn_estimated = self.estimated,
+            .session_total = ctx.session_stats.totalTokens(),
+            .turn_rate = self.rate.tokensPerSecond(),
+            .rate_estimated = self.rate.estimated,
+            .rate_partial = !self.rate.coversAllOutput(),
+            .turn_credits = self.credits,
+            .session_credits = session_credits,
+            .turn_usd = turn_usd,
+            .session_usd = session_usd,
+        });
     }
 };
 

@@ -957,7 +957,7 @@ test "agent loop output never leaves consecutive blank lines" {
             const result = try runTurn(&prov, arena, std.testing.io, &output.writer, &session_stats, false, random, "mock-model", null, &messages, &.{}, &thinking_indicator, null);
             turn_complete = result.turn_complete;
         }
-        try token_stats.printTokenFooter(&output.writer, 1, 1, false, 2, null, false, false, null, null, null, null);
+        try token_stats.printTokenFooter(&output.writer, .{ .turn_in = 1, .turn_out = 1, .turn_estimated = false, .session_total = 2 });
     }
     try output.writer.writeAll("\n> ");
 

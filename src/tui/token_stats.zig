@@ -169,6 +169,32 @@ pub fn reportableRate(tps: f64) bool {
     return std.math.isFinite(tps) and tps >= min_reportable_tps;
 }
 
+/// Everything one turn's footer line reports. A struct rather than a dozen
+/// positional arguments: most of them are nullable, so at a call site
+/// `null, false, null, null, null` names nothing and the compiler cannot catch
+/// two of them being swapped.
+pub const Footer = struct {
+    /// Tokens the turn sent and received.
+    turn_in: i64,
+    turn_out: i64,
+    /// Whether the turn's token counts were estimated rather than reported.
+    turn_estimated: bool = false,
+    /// Tokens the session has spent, aggregated over every turn.
+    session_total: i64,
+    /// The turn's generation speed, when one could be measured.
+    turn_rate: ?f64 = null,
+    /// Whether that rate was partly built from estimated token counts.
+    rate_estimated: bool = false,
+    /// Whether the rate covers only some of the turn's output.
+    rate_partial: bool = false,
+    /// AI Credits the turn and the session were billed (GitHub Copilot).
+    turn_credits: ?AiCredits = null,
+    session_credits: ?AiCredits = null,
+    /// US dollars the turn and the session were billed (OpenCode Zen).
+    turn_usd: ?Usd = null,
+    session_usd: ?Usd = null,
+};
+
 /// Prints the per-response token footer as a single dim line, e.g.
 /// `⏱ tokens: in 140 | out 120 | total 260 (session 12.4k)`. Per-turn numbers
 /// are prefixed with `~` when the turn used estimated (not provider-reported)
@@ -184,21 +210,8 @@ pub fn reportableRate(tps: f64) bool {
 /// (OpenCode Zen), it ends with those instead, e.g.
 /// `| cost $0.0012 (session $0.0123)`. A total that misses some requests'
 /// costs ends in `+`.
-pub fn printTokenFooter(
-    writer: *std.Io.Writer,
-    turn_in: i64,
-    turn_out: i64,
-    turn_estimated: bool,
-    session_total: i64,
-    turn_rate: ?f64,
-    rate_estimated: bool,
-    rate_partial: bool,
-    turn_credits: ?AiCredits,
-    session_credits: ?AiCredits,
-    turn_usd: ?Usd,
-    session_usd: ?Usd,
-) !void {
-    const tilde = if (turn_estimated) "~" else "";
+pub fn printTokenFooter(writer: *std.Io.Writer, footer: Footer) !void {
+    const tilde = if (footer.turn_estimated) "~" else "";
     var in_buf: [24]u8 = undefined;
     var out_buf: [24]u8 = undefined;
     var total_buf: [24]u8 = undefined;
@@ -206,43 +219,43 @@ pub fn printTokenFooter(
     try writer.print("\n{s}⏱ tokens: in {s}{s} | out {s}{s} | total {s}{s} (session {s})", .{
         ansi.dim,
         tilde,
-        formatTokens(&in_buf, turn_in),
+        formatTokens(&in_buf, footer.turn_in),
         tilde,
-        formatTokens(&out_buf, turn_out),
+        formatTokens(&out_buf, footer.turn_out),
         tilde,
-        formatTokens(&total_buf, turn_in + turn_out),
-        formatTokens(&session_buf, session_total),
+        formatTokens(&total_buf, footer.turn_in + footer.turn_out),
+        formatTokens(&session_buf, footer.session_total),
     });
-    if (turn_rate) |rate| {
+    if (footer.turn_rate) |rate| {
         // A rate that rounds to zero would read as a stalled model, which is
         // exactly what this segment exists to rule out, so it is left out.
         if (reportableRate(rate)) {
             // The rate covers whichever requests had timing, which can be a
             // different set from the token totals, so its marker is its own.
-            const rate_tilde = if (rate_estimated) "~" else "";
+            const rate_tilde = if (footer.rate_estimated) "~" else "";
             // A partial rate describes only some of the output, so it says so
             // rather than looking like the whole reply's speed.
-            const suffix: []const u8 = if (rate_partial) " of output" else "";
+            const suffix: []const u8 = if (footer.rate_partial) " of output" else "";
             try writer.print(" | {s}{d:.1} tok/s{s}", .{ rate_tilde, rate, suffix });
         }
     }
-    if (session_credits) |session| {
+    if (footer.session_credits) |session| {
         var turn_credits_buf: [40]u8 = undefined;
         var session_credits_buf: [40]u8 = undefined;
         // A turn whose requests reported no cost is unknown, not free.
         try writer.print(" | AI credits {s}{s} (session {s}{s})", .{
-            if (turn_credits) |turn| formatCredits(&turn_credits_buf, turn.nano) else "n/a",
-            if (turn_credits) |turn| partialMark(turn.partial) else "",
+            if (footer.turn_credits) |turn| formatCredits(&turn_credits_buf, turn.nano) else "n/a",
+            if (footer.turn_credits) |turn| partialMark(turn.partial) else "",
             formatCredits(&session_credits_buf, session.nano),
             partialMark(session.partial),
         });
     }
-    if (session_usd) |session| {
+    if (footer.session_usd) |session| {
         var turn_usd_buf: [40]u8 = undefined;
         var session_usd_buf: [40]u8 = undefined;
         try writer.print(" | cost {s}{s} (session {s}{s})", .{
-            if (turn_usd) |turn| formatUsd(&turn_usd_buf, turn.nano) else "n/a",
-            if (turn_usd) |turn| partialMark(turn.partial) else "",
+            if (footer.turn_usd) |turn| formatUsd(&turn_usd_buf, turn.nano) else "n/a",
+            if (footer.turn_usd) |turn| partialMark(turn.partial) else "",
             formatUsd(&session_usd_buf, session.nano),
             partialMark(session.partial),
         });
@@ -305,10 +318,28 @@ test "formatTokens prints absolute value for negative numbers" {
     try std.testing.expectEqualStrings("12.4k", formatTokens(&buf, -12400));
 }
 
+test "printTokenFooter defaults every optional segment off" {
+    // The struct means a caller names only what it has. With nothing but the
+    // four required fields, the line is tokens alone.
+    var out = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer out.deinit();
+    try printTokenFooter(&out.writer, .{ .turn_in = 140, .turn_out = 120, .session_total = 1234 });
+    try std.testing.expectEqualStrings(
+        "\n" ++ ansi.dim ++ "⏱ tokens: in 140 | out 120 | total 260 (session 1234)" ++ ansi.reset ++ "\n",
+        out.written(),
+    );
+}
+
 test "printTokenFooter renders exact numbers on a single dim line" {
     var out = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer out.deinit();
-    try printTokenFooter(&out.writer, 140, 120, false, 1234, null, false, false, null, null, null, null);
+    try printTokenFooter(&out.writer, .{
+        .turn_in = 140,
+        .turn_out = 120,
+        .turn_estimated = false,
+        .session_total = 1234,
+        .turn_rate = null,
+    });
     try std.testing.expectEqualStrings(
         "\n" ++ ansi.dim ++ "⏱ tokens: in 140 | out 120 | total 260 (session 1234)" ++ ansi.reset ++ "\n",
         out.written(),
@@ -318,7 +349,13 @@ test "printTokenFooter renders exact numbers on a single dim line" {
 test "printTokenFooter prefixes tilde when the turn was estimated" {
     var out = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer out.deinit();
-    try printTokenFooter(&out.writer, 140, 120, true, 1234, null, false, false, null, null, null, null);
+    try printTokenFooter(&out.writer, .{
+        .turn_in = 140,
+        .turn_out = 120,
+        .turn_estimated = true,
+        .session_total = 1234,
+        .turn_rate = null,
+    });
     try std.testing.expectEqualStrings(
         "\n" ++ ansi.dim ++ "⏱ tokens: in ~140 | out ~120 | total ~260 (session 1234)" ++ ansi.reset ++ "\n",
         out.written(),
@@ -328,7 +365,15 @@ test "printTokenFooter prefixes tilde when the turn was estimated" {
 test "printTokenFooter ends with the AI Credits billed for the turn and the session" {
     var out = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer out.deinit();
-    try printTokenFooter(&out.writer, 140, 120, false, 1234, null, false, false, .{ .nano = 90_000_000 }, .{ .nano = 1_230_000_000 }, null, null);
+    try printTokenFooter(&out.writer, .{
+        .turn_in = 140,
+        .turn_out = 120,
+        .turn_estimated = false,
+        .session_total = 1234,
+        .turn_rate = null,
+        .turn_credits = .{ .nano = 90_000_000 },
+        .session_credits = .{ .nano = 1_230_000_000 },
+    });
     try std.testing.expectEqualStrings(
         "\n" ++ ansi.dim ++ "⏱ tokens: in 140 | out 120 | total 260 (session 1234) | AI credits 0.09 (session 1.23)" ++ ansi.reset ++ "\n",
         out.written(),
@@ -338,28 +383,59 @@ test "printTokenFooter ends with the AI Credits billed for the turn and the sess
 test "printTokenFooter marks a turn with no reported cost as unknown, not free" {
     var out = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer out.deinit();
-    try printTokenFooter(&out.writer, 140, 120, false, 1234, null, false, false, null, .{ .nano = 1_230_000_000 }, null, null);
+    try printTokenFooter(&out.writer, .{
+        .turn_in = 140,
+        .turn_out = 120,
+        .turn_estimated = false,
+        .session_total = 1234,
+        .turn_rate = null,
+        .session_credits = .{ .nano = 1_230_000_000 },
+    });
     try std.testing.expect(std.mem.endsWith(u8, out.written(), "| AI credits n/a (session 1.23)" ++ ansi.reset ++ "\n"));
 }
 
 test "printTokenFooter marks totals that miss some requests' costs with a plus" {
     var out = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer out.deinit();
-    try printTokenFooter(&out.writer, 140, 120, false, 1234, null, false, false, .{ .nano = 50_000_000, .partial = true }, .{ .nano = 1_230_000_000, .partial = true }, null, null);
+    try printTokenFooter(&out.writer, .{
+        .turn_in = 140,
+        .turn_out = 120,
+        .turn_estimated = false,
+        .session_total = 1234,
+        .turn_rate = null,
+        .turn_credits = .{ .nano = 50_000_000, .partial = true },
+        .session_credits = .{ .nano = 1_230_000_000, .partial = true },
+    });
     try std.testing.expect(std.mem.endsWith(u8, out.written(), "| AI credits 0.05+ (session 1.23+)" ++ ansi.reset ++ "\n"));
 }
 
 test "printTokenFooter shows a reported zero-cost turn as 0.00" {
     var out = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer out.deinit();
-    try printTokenFooter(&out.writer, 140, 120, false, 1234, null, false, false, .{ .nano = 0 }, .{ .nano = 1_230_000_000 }, null, null);
+    try printTokenFooter(&out.writer, .{
+        .turn_in = 140,
+        .turn_out = 120,
+        .turn_estimated = false,
+        .session_total = 1234,
+        .turn_rate = null,
+        .turn_credits = .{ .nano = 0 },
+        .session_credits = .{ .nano = 1_230_000_000 },
+    });
     try std.testing.expect(std.mem.endsWith(u8, out.written(), "| AI credits 0.00 (session 1.23)" ++ ansi.reset ++ "\n"));
 }
 
 test "printTokenFooter ends with the USD cost of the turn and the session" {
     var out = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer out.deinit();
-    try printTokenFooter(&out.writer, 140, 120, false, 1234, null, false, false, null, null, .{ .nano = 1_200_000 }, .{ .nano = 12_300_000 });
+    try printTokenFooter(&out.writer, .{
+        .turn_in = 140,
+        .turn_out = 120,
+        .turn_estimated = false,
+        .session_total = 1234,
+        .turn_rate = null,
+        .turn_usd = .{ .nano = 1_200_000 },
+        .session_usd = .{ .nano = 12_300_000 },
+    });
     try std.testing.expectEqualStrings(
         "\n" ++ ansi.dim ++ "⏱ tokens: in 140 | out 120 | total 260 (session 1234) | cost $0.0012 (session $0.0123)" ++ ansi.reset ++ "\n",
         out.written(),
@@ -369,28 +445,49 @@ test "printTokenFooter ends with the USD cost of the turn and the session" {
 test "printTokenFooter marks a turn with no known price as n/a" {
     var out = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer out.deinit();
-    try printTokenFooter(&out.writer, 140, 120, false, 1234, null, false, false, null, null, null, .{ .nano = 12_300_000 });
+    try printTokenFooter(&out.writer, .{
+        .turn_in = 140,
+        .turn_out = 120,
+        .turn_estimated = false,
+        .session_total = 1234,
+        .turn_rate = null,
+        .session_usd = .{ .nano = 12_300_000 },
+    });
     try std.testing.expect(std.mem.endsWith(u8, out.written(), "| cost n/a (session $0.0123)" ++ ansi.reset ++ "\n"));
 }
 
 test "printTokenFooter marks USD totals that miss some requests with a plus" {
     var out = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer out.deinit();
-    try printTokenFooter(&out.writer, 140, 120, false, 1234, null, false, false, null, null, .{ .nano = 500_000, .partial = true }, .{ .nano = 12_300_000, .partial = true });
+    try printTokenFooter(&out.writer, .{
+        .turn_in = 140,
+        .turn_out = 120,
+        .turn_estimated = false,
+        .session_total = 1234,
+        .turn_rate = null,
+        .turn_usd = .{ .nano = 500_000, .partial = true },
+        .session_usd = .{ .nano = 12_300_000, .partial = true },
+    });
     try std.testing.expect(std.mem.endsWith(u8, out.written(), "| cost $0.0005+ (session $0.0123+)" ++ ansi.reset ++ "\n"));
 }
 
 test "printTokenFooter renders session total in k notation" {
     var out = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer out.deinit();
-    try printTokenFooter(&out.writer, 140, 120, false, 12400, null, false, false, null, null, null, null);
+    try printTokenFooter(&out.writer, .{
+        .turn_in = 140,
+        .turn_out = 120,
+        .turn_estimated = false,
+        .session_total = 12400,
+        .turn_rate = null,
+    });
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "session 12.4k") != null);
 }
 
 test "printTokenFooter renders large turns in k notation" {
     var out = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer out.deinit();
-    try @call(.never_inline, printTokenFooter, .{ &out.writer, 10000, 23000, false, 90000, null, false, false, null, null, null, null });
+    try @call(.never_inline, printTokenFooter, .{ &out.writer, Footer{ .turn_in = 10000, .turn_out = 23000, .session_total = 90000 } });
     const text = out.written();
     try std.testing.expect(std.mem.indexOf(u8, text, "in 10.0k") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "out 23.0k") != null);
@@ -401,7 +498,13 @@ test "printTokenFooter renders large turns in k notation" {
 test "printTokenFooter shows the turn's generation speed after the session total" {
     var out = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer out.deinit();
-    try printTokenFooter(&out.writer, 140, 120, false, 1234, 42.0, false, false, null, null, null, null);
+    try printTokenFooter(&out.writer, .{
+        .turn_in = 140,
+        .turn_out = 120,
+        .turn_estimated = false,
+        .session_total = 1234,
+        .turn_rate = 42.0,
+    });
     try std.testing.expectEqualStrings(
         "\n" ++ ansi.dim ++ "⏱ tokens: in 140 | out 120 | total 260 (session 1234) | 42.0 tok/s" ++ ansi.reset ++ "\n",
         out.written(),
@@ -411,7 +514,15 @@ test "printTokenFooter shows the turn's generation speed after the session total
 test "printTokenFooter puts the speed before the AI Credits segment" {
     var out = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer out.deinit();
-    try printTokenFooter(&out.writer, 140, 120, false, 1234, 42.0, false, false, .{ .nano = 90_000_000 }, .{ .nano = 1_230_000_000 }, null, null);
+    try printTokenFooter(&out.writer, .{
+        .turn_in = 140,
+        .turn_out = 120,
+        .turn_estimated = false,
+        .session_total = 1234,
+        .turn_rate = 42.0,
+        .turn_credits = .{ .nano = 90_000_000 },
+        .session_credits = .{ .nano = 1_230_000_000 },
+    });
     try std.testing.expectEqualStrings(
         "\n" ++ ansi.dim ++ "⏱ tokens: in 140 | out 120 | total 260 (session 1234) | 42.0 tok/s | AI credits 0.09 (session 1.23)" ++ ansi.reset ++ "\n",
         out.written(),
@@ -421,7 +532,15 @@ test "printTokenFooter puts the speed before the AI Credits segment" {
 test "printTokenFooter puts the speed before the USD cost segment" {
     var out = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer out.deinit();
-    try printTokenFooter(&out.writer, 140, 120, false, 1234, 12.3, false, false, null, null, .{ .nano = 1_200_000 }, .{ .nano = 12_300_000 });
+    try printTokenFooter(&out.writer, .{
+        .turn_in = 140,
+        .turn_out = 120,
+        .turn_estimated = false,
+        .session_total = 1234,
+        .turn_rate = 12.3,
+        .turn_usd = .{ .nano = 1_200_000 },
+        .session_usd = .{ .nano = 12_300_000 },
+    });
     try std.testing.expectEqualStrings(
         "\n" ++ ansi.dim ++ "⏱ tokens: in 140 | out 120 | total 260 (session 1234) | 12.3 tok/s | cost $0.0012 (session $0.0123)" ++ ansi.reset ++ "\n",
         out.written(),
@@ -431,7 +550,14 @@ test "printTokenFooter puts the speed before the USD cost segment" {
 test "printTokenFooter marks an estimated rate with a tilde" {
     var out = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer out.deinit();
-    try printTokenFooter(&out.writer, 140, 120, false, 1234, 42.0, true, false, null, null, null, null);
+    try printTokenFooter(&out.writer, .{
+        .turn_in = 140,
+        .turn_out = 120,
+        .turn_estimated = false,
+        .session_total = 1234,
+        .turn_rate = 42.0,
+        .rate_estimated = true,
+    });
     try std.testing.expect(std.mem.endsWith(u8, out.written(), "| ~42.0 tok/s" ++ ansi.reset ++ "\n"));
 }
 
@@ -440,14 +566,27 @@ test "printTokenFooter marks the rate independently of the token totals" {
     // set from the token totals, so each carries its own marker.
     var estimated_tokens = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer estimated_tokens.deinit();
-    try printTokenFooter(&estimated_tokens.writer, 140, 120, true, 1234, 42.0, false, false, null, null, null, null);
+    try printTokenFooter(&estimated_tokens.writer, .{
+        .turn_in = 140,
+        .turn_out = 120,
+        .turn_estimated = true,
+        .session_total = 1234,
+        .turn_rate = 42.0,
+    });
     const tokens_text = estimated_tokens.written();
     try std.testing.expect(std.mem.indexOf(u8, tokens_text, "in ~140") != null);
     try std.testing.expect(std.mem.endsWith(u8, tokens_text, "| 42.0 tok/s" ++ ansi.reset ++ "\n"));
 
     var estimated_rate = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer estimated_rate.deinit();
-    try printTokenFooter(&estimated_rate.writer, 140, 120, false, 1234, 42.0, true, false, null, null, null, null);
+    try printTokenFooter(&estimated_rate.writer, .{
+        .turn_in = 140,
+        .turn_out = 120,
+        .turn_estimated = false,
+        .session_total = 1234,
+        .turn_rate = 42.0,
+        .rate_estimated = true,
+    });
     const rate_text = estimated_rate.written();
     try std.testing.expect(std.mem.indexOf(u8, rate_text, "in 140") != null);
     try std.testing.expect(std.mem.endsWith(u8, rate_text, "| ~42.0 tok/s" ++ ansi.reset ++ "\n"));
@@ -456,7 +595,14 @@ test "printTokenFooter marks the rate independently of the token totals" {
 test "printTokenFooter marks a rate that covers only part of the output" {
     var out = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer out.deinit();
-    try printTokenFooter(&out.writer, 600, 600, false, 1234, 42.0, false, true, null, null, null, null);
+    try printTokenFooter(&out.writer, .{
+        .turn_in = 600,
+        .turn_out = 600,
+        .turn_estimated = false,
+        .session_total = 1234,
+        .turn_rate = 42.0,
+        .rate_partial = true,
+    });
     // Without the suffix a partial rate is indistinguishable from a complete one.
     try std.testing.expect(std.mem.endsWith(u8, out.written(), "| 42.0 tok/s of output" ++ ansi.reset ++ "\n"));
 }
@@ -464,19 +610,37 @@ test "printTokenFooter marks a rate that covers only part of the output" {
 test "printTokenFooter renders low and high speeds with one decimal" {
     var out = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer out.deinit();
-    try printTokenFooter(&out.writer, 140, 120, false, 1234, 3.7, false, false, null, null, null, null);
+    try printTokenFooter(&out.writer, .{
+        .turn_in = 140,
+        .turn_out = 120,
+        .turn_estimated = false,
+        .session_total = 1234,
+        .turn_rate = 3.7,
+    });
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "| 3.7 tok/s") != null);
 
     var fast = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer fast.deinit();
-    try printTokenFooter(&fast.writer, 140, 120, false, 1234, 128.5, false, false, null, null, null, null);
+    try printTokenFooter(&fast.writer, .{
+        .turn_in = 140,
+        .turn_out = 120,
+        .turn_estimated = false,
+        .session_total = 1234,
+        .turn_rate = 128.5,
+    });
     try std.testing.expect(std.mem.indexOf(u8, fast.written(), "| 128.5 tok/s") != null);
 }
 
 test "printTokenFooter omits the speed segment when no rate is known" {
     var out = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer out.deinit();
-    try printTokenFooter(&out.writer, 140, 120, false, 1234, null, false, false, null, null, null, null);
+    try printTokenFooter(&out.writer, .{
+        .turn_in = 140,
+        .turn_out = 120,
+        .turn_estimated = false,
+        .session_total = 1234,
+        .turn_rate = null,
+    });
     // Byte-identical to the line before the segment existed.
     try std.testing.expectEqualStrings(
         "\n" ++ ansi.dim ++ "⏱ tokens: in 140 | out 120 | total 260 (session 1234)" ++ ansi.reset ++ "\n",
@@ -489,7 +653,13 @@ test "printTokenFooter omits a zero or non-finite speed rather than showing it" 
     for ([_]f64{ 0, -1, std.math.inf(f64), std.math.nan(f64) }) |rate| {
         var out = std.Io.Writer.Allocating.init(std.testing.allocator);
         defer out.deinit();
-        try printTokenFooter(&out.writer, 140, 120, false, 1234, rate, false, false, null, null, null, null);
+        try printTokenFooter(&out.writer, .{
+            .turn_in = 140,
+            .turn_out = 120,
+            .turn_estimated = false,
+            .session_total = 1234,
+            .turn_rate = rate,
+        });
         try std.testing.expect(std.mem.indexOf(u8, out.written(), "tok/s") == null);
     }
 }
@@ -499,7 +669,13 @@ test "printTokenFooter omits a speed that would round to 0.0" {
     for ([_]f64{ 0.001, 0.02, 0.049 }) |rate| {
         var out = std.Io.Writer.Allocating.init(std.testing.allocator);
         defer out.deinit();
-        try printTokenFooter(&out.writer, 140, 120, false, 1234, rate, false, false, null, null, null, null);
+        try printTokenFooter(&out.writer, .{
+            .turn_in = 140,
+            .turn_out = 120,
+            .turn_estimated = false,
+            .session_total = 1234,
+            .turn_rate = rate,
+        });
         try std.testing.expect(std.mem.indexOf(u8, out.written(), "tok/s") == null);
     }
 }
@@ -507,7 +683,13 @@ test "printTokenFooter omits a speed that would round to 0.0" {
 test "printTokenFooter keeps the slowest speed that still shows a digit" {
     var out = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer out.deinit();
-    try printTokenFooter(&out.writer, 140, 120, false, 1234, 0.05, false, false, null, null, null, null);
+    try printTokenFooter(&out.writer, .{
+        .turn_in = 140,
+        .turn_out = 120,
+        .turn_estimated = false,
+        .session_total = 1234,
+        .turn_rate = 0.05,
+    });
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "| 0.1 tok/s") != null);
 }
 
