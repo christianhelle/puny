@@ -106,7 +106,7 @@ pub fn runTurnWithMode(
     acc.show_thinking = show_thinking;
     defer acc.deinit();
     // Record partial tokens even when an error interrupts the turn mid-stream.
-    errdefer session_stats.finalizeTurn(acc.usage, false);
+    errdefer session_stats.finalizeTurn(acc.usage, acc.usage == null, false);
     const callback = acc.streamCallback();
 
     const outcome = try chat_retry.runChatWithRetry(prov, arena, request, callback, io, random, stdout_writer);
@@ -945,7 +945,7 @@ test "runTurn estimates unreported input with the tool definitions" {
     const tool_definitions = [_]openai.ToolDefinition{.{ .function = .{ .object = function } }};
 
     const result = try runTurn(&prov, arena, std.testing.io, &output.writer, &session_stats, false, random, "mock-model", null, &messages, &tool_definitions, null, null);
-    session_stats.finalizeTurn(result.usage, result.turn_complete);
+    session_stats.finalizeTurn(result.usage, result.usage_estimated, result.turn_complete);
 
     // 2 tokens for "say fast" and 12 for the 51-character tool definition.
     try std.testing.expect(result.usage_estimated);

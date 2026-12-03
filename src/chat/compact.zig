@@ -227,7 +227,7 @@ pub fn summarize(
         .tools = &.{},
         .stream = true,
     }, acc.streamCallback(), io, random, stdout_writer);
-    session_stats.finalizeTurn(acc.usage, false);
+    session_stats.finalizeTurn(acc.usage, acc.usage == null, false);
     usage_out.* = if (acc.usage) |reported|
         .{ .usage = reported }
     else

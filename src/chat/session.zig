@@ -604,7 +604,7 @@ const TurnTally = struct {
         if (usage) |u| {
             self.input_tokens += u.input_tokens;
             self.output_tokens += u.output_tokens;
-            self.rate.add(u);
+            self.rate.add(u, estimated);
         }
         if (if (usage) |u| u.nano_ai_credits else null) |nano| {
             const so_far: i64 = if (self.credits) |c| c.nano else 0;
@@ -697,13 +697,13 @@ const AbandonReason = enum { cancelled, failed };
 /// Ends a turn the user cancelled or the provider failed: rolls the
 /// conversation back, drops skills the turn loaded, and still counts the
 /// tokens it used. See `rollBackFailedTurn` for why a failure drops the prompt.
-fn abandonTurn(ctx: *ChatLoopContext, usage: ?openai.TurnUsage, reason: AbandonReason) !void {
+fn abandonTurn(ctx: *ChatLoopContext, usage: ?openai.TurnUsage, estimated: bool, reason: AbandonReason) !void {
     switch (reason) {
         .cancelled => rollBackCancelledTurn(ctx.messages),
         .failed => rollBackFailedTurn(ctx.messages),
     }
     while (skills.takePendingSkill(ctx.messages_arena.allocator())) |_| {}
-    ctx.session_stats.finalizeTurn(usage, false);
+    ctx.session_stats.finalizeTurn(usage, estimated, false);
     if (reason == .failed) {
         try ctx.stdout_writer.print(
             "\n{s}Removed that message from the conversation. Send it again to retry.{s}\n",
@@ -759,12 +759,12 @@ fn runTurn(ctx: *ChatLoopContext) !TurnReport {
 
         if (result.was_cancelled) {
             turn_cancelled = true;
-            try abandonTurn(ctx, result.usage, .cancelled);
+            try abandonTurn(ctx, result.usage, result.usage_estimated, .cancelled);
             break;
         }
         if (result.had_error) {
             turn_had_error = true;
-            try abandonTurn(ctx, result.usage, .failed);
+            try abandonTurn(ctx, result.usage, result.usage_estimated, .failed);
             break;
         }
 
@@ -777,7 +777,7 @@ fn runTurn(ctx: *ChatLoopContext) !TurnReport {
             try printNotice(ctx.stdout_writer, "Skill: {s}", .{pending.name});
         }
 
-        ctx.session_stats.finalizeTurn(result.usage, result.turn_complete);
+        ctx.session_stats.finalizeTurn(result.usage, result.usage_estimated, result.turn_complete);
 
         // Tool results are in place by now, so every tool call stays paired.
         // At the request limit, typed lines wait for the next prompt rather
