@@ -61,8 +61,8 @@ pub const PerModelStats = struct {
     reasoning_output_tokens: i64 = 0,
     ttft_sum: f64 = 0,
     ttft_count: usize = 0,
-    tps_sum: f64 = 0,
-    tps_count: usize = 0,
+    /// Output-token throughput across the model's requests.
+    rate: RateAccumulator = .{},
     /// AI Credits the provider billed, in billionths of a credit, summed over
     /// the requests that report them.
     nano_ai_credits: i64 = 0,
@@ -94,7 +94,6 @@ pub const SessionStats = struct {
     current_turn_output: i64 = 0,
     current_turn_reasoning: i64 = 0,
     current_turn_ttft: ?f64 = null,
-    current_turn_tps: ?f64 = null,
 
     /// What is known about the USD prices of the model being called.
     current_prices: pricing.ModelPrices = .not_billed,
@@ -176,7 +175,6 @@ pub const SessionStats = struct {
         self.current_turn_output = 0;
         self.current_turn_reasoning = 0;
         self.current_turn_ttft = null;
-        self.current_turn_tps = null;
         self.activeModelStats().input_tokens += input_tokens;
     }
 
@@ -250,15 +248,7 @@ pub const SessionStats = struct {
                 self.current_turn_reasoning = r;
             }
 
-            if (u.tokens_per_second) |t| {
-                if (self.current_turn_tps) |prev| {
-                    stats.tps_sum += t - prev;
-                } else {
-                    stats.tps_sum += t;
-                    stats.tps_count += 1;
-                }
-                self.current_turn_tps = t;
-            }
+            stats.rate.add(u);
 
             if (u.time_to_first_token_seconds) |t| {
                 if (self.current_turn_ttft == null) {
@@ -412,8 +402,8 @@ pub const SessionStats = struct {
                     try writer.print("  Cost (USD):          {s}\n", .{usd});
                 }
             }
-            if (stats.tps_count > 0) {
-                try writer.print("  Avg tokens/sec:      {d:.1}\n", .{stats.tps_sum / @as(f64, @floatFromInt(stats.tps_count))});
+            if (stats.rate.tokensPerSecond()) |tps| {
+                try writer.print("  Avg tokens/sec:      {d:.1}\n", .{tps});
             }
             if (stats.ttft_count > 0) {
                 try writer.print("  Avg TTFT:            {d:.2}s\n", .{stats.ttft_sum / @as(f64, @floatFromInt(stats.ttft_count))});
@@ -491,6 +481,37 @@ test "RateAccumulator reports no rate for an empty accumulator" {
     try std.testing.expectEqual(@as(?f64, null), rate.tokensPerSecond());
 }
 
+test "SessionStats.print reports the token-weighted rate, not a mean of rates" {
+    var stats = SessionStats.init(std.testing.allocator, std.testing.io);
+    defer stats.deinit();
+    // A 2-token tool call at 1000 tok/s and a 500-token answer at 50 tok/s.
+    try stats.beginTurn("model-a", 10);
+    stats.finalizeTurn(.{ .input_tokens = 10, .output_tokens = 2, .tokens_per_second = 1000.0 }, false);
+    try stats.beginTurn("model-a", 10);
+    stats.finalizeTurn(.{ .input_tokens = 10, .output_tokens = 500, .tokens_per_second = 50.0 }, true);
+
+    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer output.deinit();
+    try stats.print(std.testing.io, &output.writer);
+
+    const written = output.written();
+    // A mean of the two rates would read 525.0; the weighted rate is 50.2.
+    try std.testing.expect(std.mem.indexOf(u8, written, "Avg tokens/sec:      50.2\n") != null);
+}
+
+test "SessionStats.print omits the rate when no request could be timed" {
+    var stats = SessionStats.init(std.testing.allocator, std.testing.io);
+    defer stats.deinit();
+    try stats.beginTurn("model-a", 10);
+    stats.finalizeTurn(.{ .input_tokens = 10, .output_tokens = 500 }, true);
+
+    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer output.deinit();
+    try stats.print(std.testing.io, &output.writer);
+
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "Avg tokens/sec") == null);
+}
+
 test "SessionStats begins turn with input tokens" {
     var stats = SessionStats.init(std.testing.allocator, std.testing.io);
     defer stats.deinit();
@@ -543,7 +564,7 @@ test "SessionStats finalizes turn and reconciles usage" {
     try std.testing.expectEqual(@as(i64, 12), model_stats.input_tokens);
     try std.testing.expectEqual(@as(i64, 7), model_stats.output_tokens);
     try std.testing.expectEqual(@as(usize, 1), model_stats.ttft_count);
-    try std.testing.expectEqual(@as(usize, 1), model_stats.tps_count);
+    try std.testing.expectApproxEqAbs(@as(f64, 10.0), model_stats.rate.tokensPerSecond().?, 0.001);
     try std.testing.expectEqual(@as(i64, 1), model_stats.reasoning_output_tokens);
 }
 
