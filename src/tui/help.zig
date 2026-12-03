@@ -8,7 +8,7 @@ pub fn showHelp(writer: *std.Io.Writer) !void {
     try writer.print("\n{s}Available commands:{s}\n", .{ ansi.yellow, ansi.reset });
     try printCommand(writer, "/quit, /exit", "Exit Puny");
     try printCommand(writer, "/new, /reset", "New session");
-    try printCommand(writer, "/stats", "Show session statistics");
+    try printCommand(writer, "/stats", "Session statistics, including generation speed");
     try printCommand(writer, "/compact", "Summarize the conversation to free context");
     try printCommand(writer, "/edit", "Remove a message or rewind the conversation");
     try printCommand(writer, "/context [n|tier]", "Show context usage or set its limit or tier");
@@ -28,6 +28,7 @@ pub fn showHelp(writer: *std.Io.Writer) !void {
     try writer.print("\n{s}Tip:{s} Keep typing while Puny works and press Enter to queue a message.\n", .{ ansi.yellow, ansi.reset });
     try writer.print("{s}Tip:{s} Type @ to search and attach files to your prompt.\n", .{ ansi.yellow, ansi.reset });
     try writer.print("{s}Tip:{s} Type / to pick a command or skill, Tab to fill it in, Enter to run it.\n", .{ ansi.yellow, ansi.reset });
+    try writer.print("{s}Tip:{s} The ⏱ line under each reply shows its speed in tok/s; a leading ~ marks an estimate, and \" of output\" means only part of the reply could be timed.\n", .{ ansi.yellow, ansi.reset });
     try writer.flush();
 }
 
@@ -60,6 +61,9 @@ test "showHelp lists all commands" {
     try std.testing.expect(std.mem.indexOf(u8, text, "Type @ to search and attach files") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "Type / to pick a command or skill") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "press Enter to queue a message") != null);
+    // The footer's markers are explained in-app, not only in the README.
+    try std.testing.expect(std.mem.indexOf(u8, text, "tok/s") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "of output") != null);
 }
 
 test "printCommand pads short command names to the column width" {
@@ -123,5 +127,5 @@ test "showHelp starts one blank line below the prompt and ends its own line" {
 
     const text = output.written();
     try std.testing.expect(std.mem.startsWith(u8, text, "\n" ++ ansi.yellow ++ "Available commands:"));
-    try std.testing.expect(std.mem.endsWith(u8, text, "run it.\n"));
+    try std.testing.expect(std.mem.endsWith(u8, text, "\n"));
 }
