@@ -414,8 +414,12 @@ pub const SessionStats = struct {
                 }
             }
             if (stats.rate.tokensPerSecond()) |tps| {
-                const tilde = if (stats.rate.estimated) "~" else "";
-                try writer.print("  Avg tokens/sec:      {s}{d:.1}\n", .{ tilde, tps });
+                // The footer omits a rate that rounds to 0.0, so do the same
+                // here rather than reporting a stalled-looking number.
+                if (tps >= 0.05) {
+                    const tilde = if (stats.rate.estimated) "~" else "";
+                    try writer.print("  Avg tokens/sec:      {s}{d:.1}\n", .{ tilde, tps });
+                }
             }
             if (stats.ttft_count > 0) {
                 try writer.print("  Avg TTFT:            {d:.2}s\n", .{stats.ttft_sum / @as(f64, @floatFromInt(stats.ttft_count))});
@@ -560,6 +564,20 @@ test "RateAccumulator stays marked once any request was estimated" {
     rate.add(.{ .input_tokens = 0, .output_tokens = 100, .decode_seconds = 2.0 }, true);
     // The marker cannot be recovered once mixed, so it must stick.
     try std.testing.expect(rate.estimated);
+}
+
+test "SessionStats.print omits a rate that would round to 0.0" {
+    var stats = SessionStats.init(std.testing.allocator, std.testing.io);
+    defer stats.deinit();
+    try stats.beginTurn("model-a", 10);
+    // 1 token over 100 seconds is 0.01 tok/s, which would print as "0.0".
+    stats.finalizeTurn(.{ .input_tokens = 10, .output_tokens = 1, .decode_seconds = 100.0 }, false, true);
+
+    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer output.deinit();
+    try stats.print(std.testing.io, &output.writer);
+
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "Avg tokens/sec") == null);
 }
 
 test "SessionStats begins turn with input tokens" {

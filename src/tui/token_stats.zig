@@ -200,7 +200,9 @@ pub fn printTokenFooter(
         formatTokens(&session_buf, session_total),
     });
     if (turn_rate) |rate| {
-        if (std.math.isFinite(rate) and rate > 0) {
+        // A rate that rounds to zero would read as a stalled model, which is
+        // exactly what this segment exists to rule out, so it is left out.
+        if (std.math.isFinite(rate) and rate >= 0.05) {
             try writer.print(" | {s}{d:.1} tok/s", .{ tilde, rate });
         }
     }
@@ -444,6 +446,23 @@ test "printTokenFooter omits a zero or non-finite speed rather than showing it" 
         try printTokenFooter(&out.writer, 140, 120, false, 1234, rate, null, null, null, null);
         try std.testing.expect(std.mem.indexOf(u8, out.written(), "tok/s") == null);
     }
+}
+
+test "printTokenFooter omits a speed that would round to 0.0" {
+    // 0.04 tok/s renders as "0.0", which reads as a stalled model.
+    for ([_]f64{ 0.001, 0.02, 0.049 }) |rate| {
+        var out = std.Io.Writer.Allocating.init(std.testing.allocator);
+        defer out.deinit();
+        try printTokenFooter(&out.writer, 140, 120, false, 1234, rate, null, null, null, null);
+        try std.testing.expect(std.mem.indexOf(u8, out.written(), "tok/s") == null);
+    }
+}
+
+test "printTokenFooter keeps the slowest speed that still shows a digit" {
+    var out = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer out.deinit();
+    try printTokenFooter(&out.writer, 140, 120, false, 1234, 0.05, null, null, null, null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "| 0.1 tok/s") != null);
 }
 
 test "formatTokens handles single digit and negative inputs" {
