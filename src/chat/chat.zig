@@ -106,7 +106,9 @@ pub fn runTurnWithMode(
     acc.show_thinking = show_thinking;
     defer acc.deinit();
     // Record partial tokens even when an error interrupts the turn mid-stream.
-    errdefer session_stats.finalizeTurn(acc.usage, .{ .estimated = acc.usage == null });
+    // The measured window is attached here too: an error path that finalized
+    // without it would contribute tokens to the totals but never to any rate.
+    errdefer session_stats.finalizeTurn(timedUsage(acc.usage, &acc), .{ .estimated = acc.usage == null });
     const callback = acc.streamCallback();
 
     const outcome = try chat_retry.runChatWithRetry(prov, arena, request, callback, io, random, stdout_writer);
@@ -125,18 +127,16 @@ pub fn runTurnWithMode(
         .failed => {
             _ = try acc.finishStream();
             if (indicator_opt) |i| try i.finish(io, stdout_writer, indicator_offset, false, has_streamed_content, .error_, provider_ttft);
-            return .{ .turn_complete = true, .usage = acc.usage, .usage_estimated = acc.usage == null, .had_error = true };
+            // A request that failed after reporting usage still spent the
+            // seconds it streamed for. Without the window those tokens would
+            // count towards the totals but never towards any rate, so the
+            // figure would describe less output than it claims to.
+            return .{ .turn_complete = true, .usage = timedUsage(acc.usage, &acc), .usage_estimated = acc.usage == null, .had_error = true };
         },
     }
 
     const turn_usage_estimated = acc.usage == null;
-    const turn_usage = if (acc.usage) |u| blk: {
-        // The provider's token counts are authoritative, but the decode window
-        // is ours: no provider can time what it took for the bytes to arrive.
-        var reported = u;
-        if (reported.decode_seconds == null) reported.decode_seconds = acc.decodeSeconds();
-        break :blk reported;
-    } else blk: {
+    const turn_usage = if (acc.usage) |_| timedUsage(acc.usage, &acc) else blk: {
         var estimated = usage_estimator.estimateUsage(messages.items, acc.estimatedOutputChars());
         estimated.input_tokens += tool_tokens;
         estimated.decode_seconds = acc.decodeSeconds();
@@ -211,6 +211,19 @@ pub fn runTurnWithMode(
     }
 
     return .{ .turn_complete = true, .usage = turn_usage, .usage_estimated = turn_usage_estimated };
+}
+
+/// The provider's usage with the locally measured decode window filled in when
+/// the provider gave none. The token counts are the provider's; the window is
+/// always ours, since no provider can time what it took for the bytes to
+/// arrive. A provider that reports its own rate keeps the seconds implied by
+/// it, which `RateAccumulator` prefers anyway.
+fn timedUsage(usage: ?openai.TurnUsage, acc: *OpenAiAccumulator) ?openai.TurnUsage {
+    const reported = usage orelse return null;
+    if (reported.decode_seconds != null) return reported;
+    var timed = reported;
+    timed.decode_seconds = acc.decodeSeconds();
+    return timed;
 }
 
 fn printToolCall(
@@ -660,6 +673,44 @@ test "runTurn executes tool calls and appends tool results" {
     }
 }
 
+test "runTurn reports a decode window for a failed turn that reported usage" {
+    const mock = @import("../providers/mock.zig");
+    var prov = provider.Provider{ .mock = mock.MockClient.init(std.testing.allocator, std.testing.io) };
+    defer prov.deinit();
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer output.deinit();
+
+    var session_stats = stats.SessionStats.init(std.testing.allocator, std.testing.io);
+    defer session_stats.deinit();
+
+    var random_source: std.Random.IoSource = .{ .io = std.testing.io };
+    const random = random_source.interface();
+
+    var messages = std.ArrayList(openai.Message).empty;
+    defer messages.deinit(arena);
+    try messages.append(arena, .{ .user = "drop the stream" });
+
+    const result = try runTurn(&prov, arena, std.testing.io, &output.writer, &session_stats, false, random, "mock-model", null, &messages, &.{}, null, null);
+
+    try std.testing.expect(result.turn_complete);
+    try std.testing.expect(result.had_error);
+    // The provider reported usage before the stream failed, so those tokens
+    // must reach the rate with the seconds it took to stream them.
+    try std.testing.expect(!result.usage_estimated);
+    try std.testing.expectEqual(@as(i64, 156), result.usage.?.output_tokens);
+    try std.testing.expect(result.usage.?.decode_seconds != null);
+
+    session_stats.finalizeTurn(result.usage, .{ .estimated = result.usage_estimated, .complete = result.turn_complete });
+    const rate = session_stats.models.items[0].stats.rate;
+    try std.testing.expect(rate.tokensPerSecond() != null);
+    try std.testing.expect(rate.coversAllOutput());
+}
+
 test "runTurn reports a failed turn for a non-transient error" {
     const mock = @import("../providers/mock.zig");
     var prov = provider.Provider{ .mock = mock.MockClient.init(std.testing.allocator, std.testing.io) };
@@ -824,6 +875,52 @@ test "runTurn completes an empty turn without appending a message" {
     try std.testing.expectEqual(@as(usize, 1), messages.items.len);
 }
 
+test "runTurn keeps the measured window when the stream errors mid-flight" {
+    const cancel = @import("../core/cancel.zig");
+    cancel.reset();
+    defer cancel.reset();
+
+    // A provider whose stream fails after emitting output exercises the
+    // errdefer path: the tokens it streamed must still reach the rate, which
+    // needs the measured window attached before finalizing.
+    var session_stats = stats.SessionStats.init(std.testing.allocator, std.testing.io);
+    defer session_stats.deinit();
+    try session_stats.beginTurn("model-a", 10);
+    var acc = OpenAiAccumulator.init(std.testing.allocator, std.testing.io, null, &session_stats);
+    defer acc.deinit();
+
+    try acc.onEvent(.{ .content = "partial output" });
+    std.Io.sleep(std.testing.io, .{ .nanoseconds = 2 * std.time.ns_per_ms }, .awake) catch {};
+    try acc.onEvent(.{ .content = " more" });
+
+    const usage: ?openai.TurnUsage = .{ .input_tokens = 10, .output_tokens = 20 };
+    const timed = timedUsage(usage, &acc).?;
+    // Before this, the error path finalized without the window and the request
+    // contributed tokens but never seconds.
+    try std.testing.expect(timed.decode_seconds != null);
+    try std.testing.expect(timed.decode_seconds.? > 0);
+}
+
+test "timedUsage keeps a window the provider already supplied" {
+    var session_stats = stats.SessionStats.init(std.testing.allocator, std.testing.io);
+    defer session_stats.deinit();
+    try session_stats.beginTurn("model-a", 0);
+    var acc = OpenAiAccumulator.init(std.testing.allocator, std.testing.io, null, &session_stats);
+    defer acc.deinit();
+
+    const timed = timedUsage(.{ .input_tokens = 1, .output_tokens = 2, .decode_seconds = 3.5 }, &acc).?;
+    try std.testing.expectEqual(@as(f64, 3.5), timed.decode_seconds.?);
+}
+
+test "timedUsage passes null usage through" {
+    var session_stats = stats.SessionStats.init(std.testing.allocator, std.testing.io);
+    defer session_stats.deinit();
+    try session_stats.beginTurn("model-a", 0);
+    var acc = OpenAiAccumulator.init(std.testing.allocator, std.testing.io, null, &session_stats);
+    defer acc.deinit();
+    try std.testing.expectEqual(@as(?openai.TurnUsage, null), timedUsage(null, &acc));
+}
+
 test "effectiveEffort keeps an explicit level even when the chat log is on" {
     try std.testing.expectEqual(
         @as(?openai.ReasoningEffort, .low),
@@ -902,7 +999,7 @@ test "agent loop output never leaves consecutive blank lines" {
             const result = try runTurn(&prov, arena, std.testing.io, &output.writer, &session_stats, false, random, "mock-model", null, &messages, &.{}, &thinking_indicator, null);
             turn_complete = result.turn_complete;
         }
-        try token_stats.printTokenFooter(&output.writer, 1, 1, false, 2, null, false, false, null, null, null, null);
+        try token_stats.printTokenFooter(&output.writer, .{ .turn_in = 1, .turn_out = 1, .turn_estimated = false, .session_total = 2 });
     }
     try output.writer.writeAll("\n> ");
 

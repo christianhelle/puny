@@ -307,14 +307,20 @@ a two-token tool call. A rate the provider reports itself wins over the measured
 one.
 
 Numbers from a turn whose token counts were estimated, which happens when a
-provider sends no usage, are prefixed with `~`. The speed segment is left out
-when no rate could be derived — a turn that produced no output, one too fast to
-time, or one slower than 0.05 tokens per second — rather than printing a `0.0`
-that reads as a stalled model.
+provider sends no usage, are prefixed with `~`. The speed carries its own `~`
+when the requests it covers were partly estimated, since the rate can describe a
+different set of requests from the token totals. A rate that covers only some of
+the turn's output — because a request reported tokens but no timing — is marked
+`| 42.0 tok/s of output`, and `/stats` says the same with a token count.
 
-The line is a single dim line but has no fixed width budget: with tokens, speed,
-and a cost segment it can reach about 100 columns, so a narrow terminal wraps it.
-Turning the cost off by not using a billing provider is the only way to shorten it.
+The speed segment is left out when no rate could be derived: a turn that produced
+no output, one too fast to time, one whose measured span exceeds 15 minutes (a
+suspend or debugger pause is not the model's speed), or one slower than 0.05
+tokens per second. Printing `0.0` would read as a stalled model.
+
+The line has no fixed width. Rather than wrap in a narrow terminal it drops
+optional segments from the right — the cost first, then the speed — so the token
+counts always fit. `/help` explains the markers in-session.
 
 ### OpenCode Go
 
@@ -925,7 +931,7 @@ While in a chat session:
 
 - `/quit` or `/exit` — exit Puny
 - `/new` or `/reset` — clear the conversation, start a new session, and unload all skills
-- `/stats` — show session statistics (turns, requests, and tokens summed over every request) and memory usage; with GitHub Copilot it also shows the [AI Credits](https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing) each model and the whole session used, as Copilot reports them per request, and with OpenCode Zen it shows the US dollars each model and the session cost, priced from Zen's published rates. Every model also shows its average generation speed in tokens per second, weighted by output tokens so a long answer counts for more than a short tool call: a rate the provider reports wins, and otherwise Puny measures the time from the first streamed token to the end of the stream
+- `/stats` — show session statistics (turns, requests, and tokens summed over every request) and memory usage; with GitHub Copilot it also shows the [AI Credits](https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing) each model and the whole session used, as Copilot reports them per request, and with OpenCode Zen it shows the US dollars each model and the session cost, priced from Zen's published rates. Every model also shows its average generation speed in tokens per second, weighted by output tokens so a long answer counts for more than a short tool call: a rate the provider reports wins, and otherwise Puny measures the time from the first streamed token to the last. The `~` there works as in the footer, marking a rate built partly from estimated tokens, and a rate covering only some of the model's output says so with a token count; a rate below 0.05 tokens per second is left out rather than shown as `0.0`
 - `/compact` — summarize the conversation so far into one message to free context
 - `/edit` — pick a prompt or reply from the conversation, then remove it or rewind to it (removing everything after it); removing a reply also removes its tool calls and results, and the edited conversation is saved to the session
 - `/context [tokens|off|default|long]` — show how full the context is and a breakdown of what fills it (system prompt, tools, skills, messages), set the context limit for this conversation, pick a [context tier](#context-tiers), or turn auto compaction off
@@ -1080,6 +1086,7 @@ The mock provider returns canned responses and simulates tool calls based on key
 | `help`                     | Lists every prompt the mock understands, with descriptions |
 | `choice`                   | Calls `ask_user` tool with a database question |
 | `error`, `timeout`, `fail` | Simulates a network error                     |
+| `drop`                     | Streams output and usage, then fails mid-stream |
 | _(after a tool result)_    | Returns a completion acknowledging the result (repeating your answer after `ask_user`) |
 | _(anything else)_          | Returns a canned text response                |
 

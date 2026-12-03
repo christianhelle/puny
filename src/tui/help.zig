@@ -123,5 +123,5 @@ test "showHelp starts one blank line below the prompt and ends its own line" {
 
     const text = output.written();
     try std.testing.expect(std.mem.startsWith(u8, text, "\n" ++ ansi.yellow ++ "Available commands:"));
-    try std.testing.expect(std.mem.endsWith(u8, text, "run it.\n"));
+    try std.testing.expect(std.mem.endsWith(u8, text, "\n"));
 }
