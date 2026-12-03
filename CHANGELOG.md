@@ -3,6 +3,7 @@
 ## [Unreleased Changes]
 
 ### Features
+- Show average tokens per second on the token footer line ([#255](https://github.com/christianhelle/puny/pull/255)) ([@christianhelle](https://github.com/christianhelle/))
 - Improve startup time ([#253](https://github.com/christianhelle/puny/pull/253)) ([@christianhelle](https://github.com/christianhelle/))
 - Remove the /review and /orchestrate commands ([#252](https://github.com/christianhelle/puny/pull/252)) ([@christianhelle](https://github.com/christianhelle/))
 - Drop unwind tables from size-optimized builds ([#251](https://github.com/christianhelle/puny/pull/251)) ([@christianhelle](https://github.com/christianhelle/))
