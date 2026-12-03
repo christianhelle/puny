@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased Changes]
+## [v0.6.2](https://github.com/christianhelle/puny/releases/tag/v0.6.2) (2026-12-03)
 
 ### Features
 - Fix rate accuracy and footer width follow-ups from #255 ([#256](https://github.com/christianhelle/puny/pull/256)) ([@christianhelle](https://github.com/christianhelle/))
