@@ -166,16 +166,25 @@ pub const OpenAiAccumulator = struct {
         self.session_stats.addFirstTokenTiming(elapsed_s);
     }
 
+    /// The shortest decode span worth reporting a rate for. A single-delta
+    /// reply opens and closes the window inside one clock tick (~100 ns), which
+    /// would otherwise divide by that and claim millions of tokens per second.
+    /// Reporting nothing beats reporting a measurement whose resolution is the
+    /// measurement itself.
+    const min_reported_decode_seconds = 0.000001;
+
     /// Seconds spent decoding this request's output: the span from the first
     /// streamed token to the last. Null when no token arrived, so a turn that
     /// produced nothing reports no rate rather than a division by a window that
-    /// never opened.
+    /// never opened, and null when the span is too short to measure.
     pub fn decodeSeconds(self: *@This()) ?f64 {
         const start = self.decode_start orelse return null;
         const end = self.decode_end orelse return null;
         const elapsed_ns = start.raw.durationTo(end.raw).nanoseconds;
         if (elapsed_ns <= 0) return null;
-        return @as(f64, @floatFromInt(elapsed_ns)) / std.time.ns_per_s;
+        const seconds = @as(f64, @floatFromInt(elapsed_ns)) / std.time.ns_per_s;
+        if (seconds < min_reported_decode_seconds) return null;
+        return seconds;
     }
 
     /// End the decode window at the last byte of output. Called from every
@@ -193,6 +202,12 @@ pub const OpenAiAccumulator = struct {
         if (cancel.isCancelled()) {
             self.content.clearRetainingCapacity();
             self.tool_calls.clearRetainingCapacity();
+            // The turn was abandoned mid-stream, so its partial window must not
+            // survive into stats: it would otherwise be closed at accounting
+            // time and absorb the cancel latency and however long the user then
+            // took to look, reporting a rate far below the model's real one.
+            self.decode_start = null;
+            self.decode_end = null;
             return error.Canceled;
         }
         switch (ev) {
@@ -751,12 +766,13 @@ test "OpenAiAccumulator measures a decode window around the streamed content" {
     defer acc.deinit();
 
     try acc.onEvent(.{ .content = "Hello" });
+    // Let real time pass between deltas so the span clears clock resolution.
+    std.Io.sleep(std.testing.io, .{ .nanoseconds = 2 * std.time.ns_per_ms }, .awake) catch {};
     try acc.onEvent(.{ .content = " world" });
     // No finish event: the window already closed on the last output delta,
     // so it does not stretch to whenever stats happens to ask.
     try std.testing.expect(acc.decode_end != null);
     const seconds = acc.decodeSeconds().?;
-    // A real span: two deltas cannot land in the same instant.
     try std.testing.expect(seconds > 0);
 
     // The window is fixed at the last delta, so later calls agree with it.
@@ -789,6 +805,10 @@ test "OpenAiAccumulator clears the decode window on retry" {
     defer acc.deinit();
 
     try acc.onEvent(.{ .content = "abandoned" });
+    // Let the window span enough time to be measurable, then confirm a retry
+    // wipes it rather than keeping the failed attempt's span.
+    std.Io.sleep(std.testing.io, .{ .nanoseconds = 2 * std.time.ns_per_ms }, .awake) catch {};
+    try acc.onEvent(.{ .content = "more" });
     try std.testing.expect(acc.decodeSeconds() != null);
 
     acc.resetForRetry();
@@ -827,9 +847,9 @@ test "OpenAiAccumulator opens the decode window on reasoning before content" {
 
     try acc.onEvent(.{ .content = "answer" });
     try acc.onEvent(.{ .finish = "stop" });
+    // The window stays anchored at the reasoning delta, not the content.
+    try std.testing.expect(acc.decode_start != null);
     try std.testing.expect(acc.decode_end != null);
-    // Two deltas: a real span, and the window ends at the content.
-    try std.testing.expect(acc.decodeSeconds() != null);
 }
 
 test "OpenAiAccumulator keeps reasoning out of time-to-first-token" {
@@ -899,4 +919,8 @@ test "OpenAiAccumulator cancellation clears content and tool calls" {
 
     try std.testing.expectEqual(@as(usize, 0), acc.content.items.len);
     try std.testing.expect(!acc.hasToolCalls());
+    // A cancelled turn leaves no window for stats to close later.
+    try std.testing.expectEqual(@as(?std.Io.Clock.Timestamp, null), acc.decode_start);
+    try std.testing.expectEqual(@as(?std.Io.Clock.Timestamp, null), acc.decode_end);
+    try std.testing.expectEqual(@as(?f64, null), acc.decodeSeconds());
 }
