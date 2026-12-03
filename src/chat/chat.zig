@@ -127,7 +127,11 @@ pub fn runTurnWithMode(
         .failed => {
             _ = try acc.finishStream();
             if (indicator_opt) |i| try i.finish(io, stdout_writer, indicator_offset, false, has_streamed_content, .error_, provider_ttft);
-            return .{ .turn_complete = true, .usage = acc.usage, .usage_estimated = acc.usage == null, .had_error = true };
+            // A request that failed after reporting usage still spent the
+            // seconds it streamed for. Without the window those tokens would
+            // count towards the totals but never towards any rate, so the
+            // figure would describe less output than it claims to.
+            return .{ .turn_complete = true, .usage = timedUsage(acc.usage, &acc), .usage_estimated = acc.usage == null, .had_error = true };
         },
     }
 
@@ -667,6 +671,44 @@ test "runTurn executes tool calls and appends tool results" {
         .tool => |t| try std.testing.expect(std.mem.indexOf(u8, t.content, "read_file failed") != null),
         else => return error.ExpectedToolResult,
     }
+}
+
+test "runTurn reports a decode window for a failed turn that reported usage" {
+    const mock = @import("../providers/mock.zig");
+    var prov = provider.Provider{ .mock = mock.MockClient.init(std.testing.allocator, std.testing.io) };
+    defer prov.deinit();
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer output.deinit();
+
+    var session_stats = stats.SessionStats.init(std.testing.allocator, std.testing.io);
+    defer session_stats.deinit();
+
+    var random_source: std.Random.IoSource = .{ .io = std.testing.io };
+    const random = random_source.interface();
+
+    var messages = std.ArrayList(openai.Message).empty;
+    defer messages.deinit(arena);
+    try messages.append(arena, .{ .user = "drop the stream" });
+
+    const result = try runTurn(&prov, arena, std.testing.io, &output.writer, &session_stats, false, random, "mock-model", null, &messages, &.{}, null, null);
+
+    try std.testing.expect(result.turn_complete);
+    try std.testing.expect(result.had_error);
+    // The provider reported usage before the stream failed, so those tokens
+    // must reach the rate with the seconds it took to stream them.
+    try std.testing.expect(!result.usage_estimated);
+    try std.testing.expectEqual(@as(i64, 156), result.usage.?.output_tokens);
+    try std.testing.expect(result.usage.?.decode_seconds != null);
+
+    session_stats.finalizeTurn(result.usage, .{ .estimated = result.usage_estimated, .complete = result.turn_complete });
+    const rate = session_stats.models.items[0].stats.rate;
+    try std.testing.expect(rate.tokensPerSecond() != null);
+    try std.testing.expect(rate.coversAllOutput());
 }
 
 test "runTurn reports a failed turn for a non-transient error" {
