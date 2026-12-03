@@ -35,6 +35,12 @@ pub const OpenAiAccumulator = struct {
     tool_calls: std.ArrayList(openai.ToolCall),
     usage: ?openai.TurnUsage,
     turn_start: std.Io.Clock.Timestamp,
+    /// When the first output token arrived, opening the decode window. Null
+    /// until then, and again after a retry discards the failed attempt.
+    decode_start: ?std.Io.Clock.Timestamp,
+    /// When the decode window closed, at the end of the stream. Null until the
+    /// stream ends.
+    decode_end: ?std.Io.Clock.Timestamp,
     first_token_recorded: bool,
     has_streamed_output: bool,
     show_thinking: bool,
@@ -57,6 +63,8 @@ pub const OpenAiAccumulator = struct {
             .tool_calls = .empty,
             .usage = null,
             .turn_start = std.Io.Clock.Timestamp.now(io, .awake),
+            .decode_start = null,
+            .decode_end = null,
             .first_token_recorded = false,
             .has_streamed_output = false,
             .show_thinking = false,
@@ -141,9 +149,32 @@ pub const OpenAiAccumulator = struct {
         if (self.first_token_recorded) return;
         self.first_token_recorded = true;
         const now = std.Io.Clock.Timestamp.now(self.io, .awake);
+        self.decode_start = now;
         const elapsed_ns = self.turn_start.raw.durationTo(now.raw).nanoseconds;
         const elapsed_s = @as(f64, @floatFromInt(elapsed_ns)) / std.time.ns_per_s;
         self.session_stats.addFirstTokenTiming(elapsed_s);
+    }
+
+    /// Seconds spent decoding this request's output: the span from the first
+    /// streamed token to the end of the stream. Null when no token arrived, so
+    /// a turn that produced nothing reports no rate rather than a division by a
+    /// window that never opened. Closes the window if the provider never sent a
+    /// finish event; the first call fixes the value for every later one.
+    pub fn decodeSeconds(self: *@This()) ?f64 {
+        self.closeDecodeWindow();
+        const start = self.decode_start orelse return null;
+        const end = self.decode_end orelse return null;
+        const elapsed_ns = start.raw.durationTo(end.raw).nanoseconds;
+        if (elapsed_ns <= 0) return null;
+        return @as(f64, @floatFromInt(elapsed_ns)) / std.time.ns_per_s;
+    }
+
+    /// Close the decode window. Called once the stream is over so the measured
+    /// span ends with the last token rather than with anything printed after it.
+    fn closeDecodeWindow(self: *@This()) void {
+        if (self.decode_end != null) return;
+        if (self.decode_start == null) return;
+        self.decode_end = std.Io.Clock.Timestamp.now(self.io, .awake);
     }
 
     pub fn onEvent(self: *@This(), ev: openai.StreamEvent) !void {
@@ -222,6 +253,7 @@ pub const OpenAiAccumulator = struct {
                 }
             },
             .finish => {
+                self.closeDecodeWindow();
                 try self.finalizeToolCalls();
             },
             .usage => |u| {
@@ -262,6 +294,10 @@ pub const OpenAiAccumulator = struct {
         self.reasoning.clearRetainingCapacity();
         self.usage = null;
         self.first_token_recorded = false;
+        // A retried attempt starts its own decode window; keeping the failed
+        // one's would stretch it by however long the failure took to surface.
+        self.decode_start = null;
+        self.decode_end = null;
         self.has_streamed_output = false;
         for (self.tool_calls.items) |tc| {
             self.allocator.free(tc.id);
@@ -670,6 +706,68 @@ test "OpenAiAccumulator finishReasoning closes the block once" {
     try acc.finishReasoning();
     try std.testing.expectEqual(after_first, output.written().len);
 }
+test "OpenAiAccumulator reports no decode seconds before a token arrives" {
+    cancel.reset();
+    var session_stats = stats.SessionStats.init(std.testing.allocator, std.testing.io);
+    defer session_stats.deinit();
+    try session_stats.beginTurn("model-a", 0);
+    var acc = OpenAiAccumulator.init(std.testing.allocator, std.testing.io, null, &session_stats);
+    defer acc.deinit();
+
+    try std.testing.expectEqual(@as(?f64, null), acc.decodeSeconds());
+
+    try acc.onEvent(.{ .finish = "stop" });
+    try std.testing.expectEqual(@as(?f64, null), acc.decodeSeconds());
+}
+
+test "OpenAiAccumulator measures a decode window around the streamed content" {
+    cancel.reset();
+    var session_stats = stats.SessionStats.init(std.testing.allocator, std.testing.io);
+    defer session_stats.deinit();
+    try session_stats.beginTurn("model-a", 0);
+    var acc = OpenAiAccumulator.init(std.testing.allocator, std.testing.io, null, &session_stats);
+    defer acc.deinit();
+
+    try acc.onEvent(.{ .content = "Hello" });
+    try acc.onEvent(.{ .content = " world" });
+    // No finish event: the window is still closed on demand.
+    const seconds = acc.decodeSeconds().?;
+    try std.testing.expect(seconds >= 0);
+
+    // The first call fixes the window, so later calls agree with it.
+    try std.testing.expectEqual(seconds, acc.decodeSeconds().?);
+}
+
+test "OpenAiAccumulator clears the decode window on retry" {
+    cancel.reset();
+    var session_stats = stats.SessionStats.init(std.testing.allocator, std.testing.io);
+    defer session_stats.deinit();
+    try session_stats.beginTurn("model-a", 0);
+    var acc = OpenAiAccumulator.init(std.testing.allocator, std.testing.io, null, &session_stats);
+    defer acc.deinit();
+
+    try acc.onEvent(.{ .content = "abandoned" });
+    try std.testing.expect(acc.decodeSeconds() != null);
+
+    acc.resetForRetry();
+    try std.testing.expectEqual(@as(?f64, null), acc.decodeSeconds());
+}
+
+test "OpenAiAccumulator decode window ignores tool call arguments" {
+    cancel.reset();
+    var session_stats = stats.SessionStats.init(std.testing.allocator, std.testing.io);
+    defer session_stats.deinit();
+    try session_stats.beginTurn("model-a", 0);
+    var acc = OpenAiAccumulator.init(std.testing.allocator, std.testing.io, null, &session_stats);
+    defer acc.deinit();
+
+    // A tool-call delta is output, so it opens the window like content does.
+    try acc.onEvent(.{ .tool_call_start = .{ .index = 0, .id = "call_1", .name = "read_file" } });
+    try std.testing.expectEqual(@as(?f64, null), acc.decodeSeconds());
+    try acc.onEvent(.{ .tool_call_delta = .{ .index = 0, .arguments = "{}" } });
+    try std.testing.expect(acc.decodeSeconds() != null);
+}
+
 test "OpenAiAccumulator cancellation clears content and tool calls" {
     cancel.reset();
     defer cancel.reset();
