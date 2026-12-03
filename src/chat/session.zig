@@ -636,6 +636,7 @@ const TurnTally = struct {
             .session_credits = session_credits,
             .turn_usd = turn_usd,
             .session_usd = session_usd,
+            .width = terminal.terminalWidth(),
         });
     }
 };

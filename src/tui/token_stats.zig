@@ -193,7 +193,61 @@ pub const Footer = struct {
     /// US dollars the turn and the session were billed (OpenCode Zen).
     turn_usd: ?Usd = null,
     session_usd: ?Usd = null,
+    /// The terminal's width, so optional segments can be dropped rather than
+    /// wrapped. Null means no budget, which is what tests and non-terminal
+    /// writers use.
+    width: ?usize = null,
 };
+
+fn renderFooterTo(writer: *std.Io.Writer, footer: Footer, with_rate: bool, with_cost: bool) !void {
+    const tilde = if (footer.turn_estimated) "~" else "";
+    var in_buf: [24]u8 = undefined;
+    var out_buf: [24]u8 = undefined;
+    var total_buf: [24]u8 = undefined;
+    var session_buf: [24]u8 = undefined;
+    try writer.print("\n{s}⏱ tokens: in {s}{s} | out {s}{s} | total {s}{s} (session {s})", .{
+        ansi.dim,
+        tilde,
+        formatTokens(&in_buf, footer.turn_in),
+        tilde,
+        formatTokens(&out_buf, footer.turn_out),
+        tilde,
+        formatTokens(&total_buf, footer.turn_in + footer.turn_out),
+        formatTokens(&session_buf, footer.session_total),
+    });
+    if (with_rate) {
+        if (footer.turn_rate) |rate| {
+            if (reportableRate(rate)) {
+                const rate_tilde = if (footer.rate_estimated) "~" else "";
+                const suffix: []const u8 = if (footer.rate_partial) " of output" else "";
+                try writer.print(" | {s}{d:.1} tok/s{s}", .{ rate_tilde, rate, suffix });
+            }
+        }
+    }
+    if (with_cost) {
+        if (footer.session_credits) |session| {
+            var turn_credits_buf: [40]u8 = undefined;
+            var session_credits_buf: [40]u8 = undefined;
+            try writer.print(" | AI credits {s}{s} (session {s}{s})", .{
+                if (footer.turn_credits) |turn| formatCredits(&turn_credits_buf, turn.nano) else "n/a",
+                if (footer.turn_credits) |turn| partialMark(turn.partial) else "",
+                formatCredits(&session_credits_buf, session.nano),
+                partialMark(session.partial),
+            });
+        }
+        if (footer.session_usd) |session| {
+            var turn_usd_buf: [40]u8 = undefined;
+            var session_usd_buf: [40]u8 = undefined;
+            try writer.print(" | cost {s}{s} (session {s}{s})", .{
+                if (footer.turn_usd) |turn| formatUsd(&turn_usd_buf, turn.nano) else "n/a",
+                if (footer.turn_usd) |turn| partialMark(turn.partial) else "",
+                formatUsd(&session_usd_buf, session.nano),
+                partialMark(session.partial),
+            });
+        }
+    }
+    try writer.print("{s}\n", .{ansi.reset});
+}
 
 /// Prints the per-response token footer as a single dim line, e.g.
 /// `⏱ tokens: in 140 | out 120 | total 260 (session 12.4k)`. Per-turn numbers
@@ -211,57 +265,126 @@ pub const Footer = struct {
 /// `| cost $0.0012 (session $0.0123)`. A total that misses some requests'
 /// costs ends in `+`.
 pub fn printTokenFooter(writer: *std.Io.Writer, footer: Footer) !void {
-    const tilde = if (footer.turn_estimated) "~" else "";
-    var in_buf: [24]u8 = undefined;
-    var out_buf: [24]u8 = undefined;
-    var total_buf: [24]u8 = undefined;
-    var session_buf: [24]u8 = undefined;
-    try writer.print("\n{s}⏱ tokens: in {s}{s} | out {s}{s} | total {s}{s} (session {s})", .{
-        ansi.dim,
-        tilde,
-        formatTokens(&in_buf, footer.turn_in),
-        tilde,
-        formatTokens(&out_buf, footer.turn_out),
-        tilde,
-        formatTokens(&total_buf, footer.turn_in + footer.turn_out),
-        formatTokens(&session_buf, footer.session_total),
-    });
-    if (footer.turn_rate) |rate| {
-        // A rate that rounds to zero would read as a stalled model, which is
-        // exactly what this segment exists to rule out, so it is left out.
-        if (reportableRate(rate)) {
-            // The rate covers whichever requests had timing, which can be a
-            // different set from the token totals, so its marker is its own.
-            const rate_tilde = if (footer.rate_estimated) "~" else "";
-            // A partial rate describes only some of the output, so it says so
-            // rather than looking like the whole reply's speed.
-            const suffix: []const u8 = if (footer.rate_partial) " of output" else "";
-            try writer.print(" | {s}{d:.1} tok/s{s}", .{ rate_tilde, rate, suffix });
-        }
+    var buf: [512]u8 = undefined;
+
+    // Try the full line first, then drop optional segments from the right
+    // until it fits. The token counts are never dropped: they are why the line
+    // exists. A caller with no width budget takes the full line.
+    const passes = [_]struct { rate: bool, cost: bool }{
+        .{ .rate = true, .cost = true },
+        .{ .rate = true, .cost = false },
+        .{ .rate = false, .cost = false },
+    };
+    var rendered: []const u8 = "";
+    for (passes) |pass| {
+        var w = std.Io.Writer.fixed(&buf);
+        try renderFooterTo(&w, footer, pass.rate, pass.cost);
+        rendered = w.buffered();
+        if (footer.width == null) break;
+        if (visibleWidth(rendered) <= footer.width.?) break;
     }
-    if (footer.session_credits) |session| {
-        var turn_credits_buf: [40]u8 = undefined;
-        var session_credits_buf: [40]u8 = undefined;
-        // A turn whose requests reported no cost is unknown, not free.
-        try writer.print(" | AI credits {s}{s} (session {s}{s})", .{
-            if (footer.turn_credits) |turn| formatCredits(&turn_credits_buf, turn.nano) else "n/a",
-            if (footer.turn_credits) |turn| partialMark(turn.partial) else "",
-            formatCredits(&session_credits_buf, session.nano),
-            partialMark(session.partial),
-        });
-    }
-    if (footer.session_usd) |session| {
-        var turn_usd_buf: [40]u8 = undefined;
-        var session_usd_buf: [40]u8 = undefined;
-        try writer.print(" | cost {s}{s} (session {s}{s})", .{
-            if (footer.turn_usd) |turn| formatUsd(&turn_usd_buf, turn.nano) else "n/a",
-            if (footer.turn_usd) |turn| partialMark(turn.partial) else "",
-            formatUsd(&session_usd_buf, session.nano),
-            partialMark(session.partial),
-        });
-    }
-    try writer.print("{s}\n", .{ansi.reset});
+
+    try writer.writeAll(rendered);
     try writer.flush();
+}
+
+/// Columns a rendered line occupies: its bytes minus the ANSI escapes and the
+/// leading newline that positions it, none of which take a column.
+fn visibleWidth(line: []const u8) usize {
+    var width: usize = 0;
+    var i: usize = 0;
+    while (i < line.len) {
+        if (line[i] == 0x1b) {
+            // Skip a CSI sequence: ESC '[' ... final byte in @-~.
+            i += 1;
+            if (i < line.len and line[i] == '[') {
+                i += 1;
+                while (i < line.len and (line[i] < 0x40 or line[i] > 0x7e)) i += 1;
+                if (i < line.len) i += 1;
+            }
+            continue;
+        }
+        if (line[i] == '\n') {
+            i += 1;
+            continue;
+        }
+        width += 1;
+        i += 1;
+    }
+    return width;
+}
+
+test "printTokenFooter drops optional segments to fit the terminal" {
+    const full = Footer{
+        .turn_in = 140,
+        .turn_out = 120,
+        .session_total = 1234,
+        .turn_rate = 42.0,
+        .turn_usd = .{ .nano = 1_200_000 },
+        .session_usd = .{ .nano = 12_300_000 },
+    };
+
+    var wide = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer wide.deinit();
+    var f = full;
+    f.width = 200;
+    try printTokenFooter(&wide.writer, f);
+    // Room for everything.
+    try std.testing.expect(std.mem.indexOf(u8, wide.written(), "tok/s") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wide.written(), "cost") != null);
+
+    var narrow = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer narrow.deinit();
+    f.width = 72;
+    try printTokenFooter(&narrow.writer, f);
+    // Cost goes first, then speed, so the token counts survive.
+    try std.testing.expect(std.mem.indexOf(u8, narrow.written(), "tok/s") != null);
+    try std.testing.expect(std.mem.indexOf(u8, narrow.written(), "cost") == null);
+    try std.testing.expect(std.mem.indexOf(u8, narrow.written(), "⏱ tokens:") != null);
+    try std.testing.expect(visibleWidth(narrow.written()) <= 72);
+}
+
+test "printTokenFooter keeps the token counts when nothing else fits" {
+    var out = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer out.deinit();
+    try printTokenFooter(&out.writer, .{
+        .turn_in = 140,
+        .turn_out = 120,
+        .session_total = 1234,
+        .turn_rate = 42.0,
+        .session_usd = .{ .nano = 12_300_000 },
+        .width = 10,
+    });
+    // Even an impossible budget leaves the numbers, which cannot be dropped.
+    try std.testing.expectEqualStrings(
+        "\n" ++ ansi.dim ++ "⏱ tokens: in 140 | out 120 | total 260 (session 1234)" ++ ansi.reset ++ "\n",
+        out.written(),
+    );
+}
+
+test "printTokenFooter never wraps a full line on a wide terminal" {
+    // The line the diff was built around: tokens, speed and cost together.
+    var out = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer out.deinit();
+    try printTokenFooter(&out.writer, .{
+        .turn_in = 12400,
+        .turn_out = 8900,
+        .turn_estimated = true,
+        .session_total = 1_234_000,
+        .turn_rate = 128.5,
+        .rate_partial = true,
+        .turn_credits = .{ .nano = 1_234_500_000_000 },
+        .session_credits = .{ .nano = 9_876_500_000_000, .partial = true },
+        .width = 120,
+    });
+    try std.testing.expect(visibleWidth(out.written()) <= 120);
+}
+
+test "visibleWidth ignores ANSI escapes and the leading newline" {
+    try std.testing.expectEqual(@as(usize, 0), visibleWidth("\n" ++ ansi.dim ++ ansi.reset ++ "\n"));
+    try std.testing.expectEqual(@as(usize, 3), visibleWidth("\n" ++ ansi.dim ++ "abc" ++ ansi.reset));
+    try std.testing.expectEqual(@as(usize, 5), visibleWidth("12345"));
+    try std.testing.expectEqual(@as(usize, 0), visibleWidth(""));
 }
 
 test "formatGrouped separates thousands with commas" {
