@@ -749,7 +749,8 @@ test "OpenAiAccumulator measures a decode window around the streamed content" {
     try acc.onEvent(.{ .content = " world" });
     // No finish event: the window is still closed on demand.
     const seconds = acc.decodeSeconds().?;
-    try std.testing.expect(seconds >= 0);
+    // A real span: two deltas cannot land in the same instant.
+    try std.testing.expect(seconds > 0);
 
     // The first call fixes the window, so later calls agree with it.
     try std.testing.expectEqual(seconds, acc.decodeSeconds().?);
@@ -770,7 +771,7 @@ test "OpenAiAccumulator clears the decode window on retry" {
     try std.testing.expectEqual(@as(?f64, null), acc.decodeSeconds());
 }
 
-test "OpenAiAccumulator decode window ignores tool call arguments" {
+test "OpenAiAccumulator opens the decode window on a tool call delta" {
     cancel.reset();
     var session_stats = stats.SessionStats.init(std.testing.allocator, std.testing.io);
     defer session_stats.deinit();
@@ -778,11 +779,12 @@ test "OpenAiAccumulator decode window ignores tool call arguments" {
     var acc = OpenAiAccumulator.init(std.testing.allocator, std.testing.io, null, &session_stats);
     defer acc.deinit();
 
-    // A tool-call delta is output, so it opens the window like content does.
+    // `tool_call_start` carries no output bytes, so it must not open the
+    // window; the arguments that follow are output, so they must.
     try acc.onEvent(.{ .tool_call_start = .{ .index = 0, .id = "call_1", .name = "read_file" } });
-    try std.testing.expectEqual(@as(?f64, null), acc.decodeSeconds());
+    try std.testing.expectEqual(@as(?std.Io.Clock.Timestamp, null), acc.decode_start);
     try acc.onEvent(.{ .tool_call_delta = .{ .index = 0, .arguments = "{}" } });
-    try std.testing.expect(acc.decodeSeconds() != null);
+    try std.testing.expect(acc.decode_start != null);
 }
 
 test "OpenAiAccumulator opens the decode window on reasoning before content" {
