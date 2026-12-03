@@ -283,6 +283,28 @@ model list and shows what each turn and the whole session cost, e.g.
 model list fetched once per model, so long-context rates and cache prices are
 included; a model that lists no prices shows no cost instead of a guess.
 
+### Token footer
+
+After every completed turn, Puny prints one dim line with the turn's tokens,
+its generation speed, and whatever the provider bills:
+
+```text
+⏱ tokens: in 140 | out 120 | total 260 (session 1234) | 42.0 tok/s | AI credits 0.09 (session 1.23)
+```
+
+The speed is the turn's output-token throughput: output tokens divided by the
+time spent generating them, measured from the first streamed token to the end
+of the stream, so a slow reply that waited on the network is not mistaken for
+slow generation. A turn that makes several model requests, by calling tools or
+by compacting, reports one rate weighted by output tokens, so a long answer
+counts for more than a two-token tool call. A rate the provider reports itself
+wins over the measured one.
+
+Numbers from a turn whose token counts were estimated, which happens when a
+provider sends no usage, are prefixed with `~`. The speed segment is left out
+when no rate could be derived — a turn that produced no output, or one too fast
+to time — rather than showing a misleading zero.
+
 ### OpenCode Go
 
 Sign in to [OpenCode Zen](https://opencode.ai/zen), subscribe to Go, copy your
@@ -892,7 +914,7 @@ While in a chat session:
 
 - `/quit` or `/exit` — exit Puny
 - `/new` or `/reset` — clear the conversation, start a new session, and unload all skills
-- `/stats` — show session statistics (turns, requests, and tokens summed over every request) and memory usage; with GitHub Copilot it also shows the [AI Credits](https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing) each model and the whole session used, as Copilot reports them per request, and with OpenCode Zen it shows the US dollars each model and the session cost, priced from Zen's published rates
+- `/stats` — show session statistics (turns, requests, and tokens summed over every request) and memory usage; with GitHub Copilot it also shows the [AI Credits](https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing) each model and the whole session used, as Copilot reports them per request, and with OpenCode Zen it shows the US dollars each model and the session cost, priced from Zen's published rates. Every model also shows its average generation speed in tokens per second, weighted by output tokens so a long answer counts for more than a short tool call: a rate the provider reports wins, and otherwise Puny measures the time from the first streamed token to the end of the stream
 - `/compact` — summarize the conversation so far into one message to free context
 - `/edit` — pick a prompt or reply from the conversation, then remove it or rewind to it (removing everything after it); removing a reply also removes its tool calls and results, and the edited conversation is saved to the session
 - `/context [tokens|off|default|long]` — show how full the context is and a breakdown of what fills it (system prompt, tools, skills, messages), set the context limit for this conversation, pick a [context tier](#context-tiers), or turn auto compaction off
