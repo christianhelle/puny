@@ -734,6 +734,41 @@ test "the settle hook keeps retrying when the rewrite fails" {
     try std.testing.expect(indicator.stop.load(.monotonic));
 }
 
+test "show installs and then removes the animator" {
+    globals_test_lock.lock();
+    defer globals_test_lock.unlock();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var output = std.Io.Writer.Allocating.init(arena_state.allocator());
+    defer output.deinit();
+
+    const previous_animate = animate;
+    const previous_out = input_bar.global.out;
+    const previous_hook = input_bar.pre_write_hook;
+    defer {
+        animate = previous_animate;
+        input_bar.global.out = previous_out;
+        input_bar.pre_write_hook = previous_hook;
+        active = null;
+    }
+
+    animate = true;
+    input_bar.global.out = &output.writer;
+
+    var indicator = testIndicator();
+    try indicator.show(&output.writer);
+
+    try std.testing.expect(active == &indicator);
+    try std.testing.expect(input_bar.pre_write_hook == settleIfPending);
+    try std.testing.expect(indicator.thread != null);
+
+    indicator.stopAnimation();
+
+    try std.testing.expect(active == null);
+    try std.testing.expect(input_bar.pre_write_hook == null);
+    try std.testing.expect(indicator.thread == null);
+}
+
 test "animated line settles to one row and is then deleted" {
     const FakeScreen = @import("fake_screen.zig").FakeScreen;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
