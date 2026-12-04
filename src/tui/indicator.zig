@@ -15,6 +15,15 @@ const frames = [_][]const u8{ "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "
 /// erase and rewrite its row, and no flow of output may be disturbed by it.
 pub var animate: bool = false;
 
+/// The indicator currently showing its row, if any. Only ever written by the
+/// thread that owns the request; read under `input_bar.screen_lock` by the
+/// settle hook below.
+var active: ?*ThinkingIndicator = null;
+
+/// How long the animator sleeps between checks for a stop, so `finish` never
+/// waits a whole frame.
+const sleep_slice_ns: u64 = 10 * std.time.ns_per_ms;
+
 fn frameFor(elapsed_ns: u64) []const u8 {
     const index = (elapsed_ns / frame_interval_ns) % frames.len;
     return frames[@intCast(index)];
@@ -67,23 +76,63 @@ pub const ThinkingIndicator = struct {
     /// Formats the wall-clock time shown after the thought duration. Tests
     /// swap it for a fixed clock.
     local_time: *const fn (std.Io, *local_time.Buffer) []const u8 = local_time.format,
+    io: std.Io = undefined,
+    /// The animator's thread, when one is running.
+    thread: ?std.Thread = null,
+    /// Tells the animator to stop. Also set by the settle hook, which fires
+    /// just before output lands below the row and ends the animation.
+    stop: std.atomic.Value(bool) = .{ .raw = false },
+    /// Set once the row is rewritten as static text. The animator may not draw
+    /// after that, because the cursor is no longer on the indicator's row.
+    settled: bool = false,
 
     pub fn init(io: std.Io) @This() {
         return .{
             .start_time = std.Io.Clock.Timestamp.now(io, .awake),
+            .io = io,
         };
     }
 
-    pub fn show(self: *const @This(), writer: *std.Io.Writer) !void {
-        _ = self;
+    pub fn show(self: *@This(), writer: *std.Io.Writer) !void {
         // Output before the indicator ends its own line, so one newline leaves
-        // a single blank line above it.
+        // a single blank line above it. This is also what an animated line
+        // settles back to, so a response too fast to see a frame costs nothing.
         try writer.print("\n{s}Thinking...{s}", .{ ansi.dim, ansi.reset });
         try writer.flush();
+        if (!animate) return;
+        const out = input_bar.global.out orelse return;
+
+        self.settled = false;
+        self.stop.store(false, .monotonic);
+        self.thread = std.Thread.spawn(.{}, run, .{ self, out }) catch null;
+        if (self.thread == null) return;
+
+        // Registered only once the row is on screen and a frame can follow, so
+        // the hook never settles a line the animator has not touched.
+        active = self;
+        input_bar.pre_write_hook = settleIfPending;
+    }
+
+    /// Stops the animator and forgets the indicator, so nothing outlives the
+    /// request that owns it. Safe to call more than once.
+    pub fn stopAnimation(self: *@This()) void {
+        self.stop.store(true, .monotonic);
+        input_bar.screen_lock.lock();
+        defer input_bar.screen_lock.unlock();
+        if (active) |current| {
+            if (current == self) {
+                active = null;
+                input_bar.pre_write_hook = null;
+            }
+        }
+        if (self.thread) |thread| {
+            thread.join();
+            self.thread = null;
+        }
     }
 
     pub fn finish(
-        self: *const @This(),
+        self: *@This(),
         io: std.Io,
         writer: *std.Io.Writer,
         cursor_offset: usize,
@@ -92,6 +141,7 @@ pub const ThinkingIndicator = struct {
         status: Status,
         provider_ttft_seconds: ?f64,
     ) !void {
+        self.stopAnimation();
         const elapsed_seconds = if (provider_ttft_seconds) |ttft|
             ttft
         else blk: {
@@ -141,6 +191,51 @@ pub const ThinkingIndicator = struct {
         try writer.flush();
     }
 };
+
+/// Animates the row until the request stops or output lands below it. Runs on
+/// its own thread because the request itself blocks waiting on the provider.
+fn run(self: *ThinkingIndicator, out: *std.Io.Writer) void {
+    while (true) {
+        var waited: u64 = 0;
+        while (waited < frame_interval_ns) {
+            if (self.stop.load(.monotonic)) return;
+            self.io.sleep(.{ .nanoseconds = @intCast(sleep_slice_ns) }, .awake) catch return;
+            waited += sleep_slice_ns;
+        }
+
+        // The lock makes a frame one write as far as the terminal is concerned,
+        // so it can neither land inside streamed output nor after it.
+        input_bar.screen_lock.lock();
+        if (self.stop.load(.monotonic) or self.settled) {
+            input_bar.screen_lock.unlock();
+            return;
+        }
+        const painted = paintFrame(self, out);
+        input_bar.screen_lock.unlock();
+        if (!painted) return;
+    }
+}
+
+fn paintFrame(self: *const ThinkingIndicator, out: *std.Io.Writer) bool {
+    const now = std.Io.Clock.Timestamp.now(self.io, .awake);
+    const elapsed = self.start_time.raw.durationTo(now.raw).nanoseconds;
+    renderFrame(out, if (elapsed > 0) @intCast(elapsed) else 0) catch return false;
+    out.flush() catch {};
+    return true;
+}
+
+/// Runs under `input_bar.screen_lock` before the screen writer emits output.
+/// That is the last moment the indicator's row is still the cursor's row, so
+/// the animation ends here and the row goes back to plain, static text.
+fn settleIfPending() anyerror!void {
+    const self = active orelse return;
+    if (self.settled) return;
+    self.settled = true;
+    self.stop.store(true, .monotonic);
+    const out = input_bar.global.out orelse return;
+    try renderSettled(out);
+    try out.flush();
+}
 
 fn formatThought(buf: []u8, elapsed_seconds: f64, time_of_day: []const u8) ![]const u8 {
     var writer = std.Io.Writer.fixed(buf);
@@ -369,4 +464,66 @@ test "renderSettled writes the static line without a frame or counter" {
 
     try renderSettled(&output.writer);
     try std.testing.expectEqualStrings("\x1b[G\x1b[K\x1b[2mThinking...\x1b[0m", output.written());
+}
+
+test "the settle hook rewrites the row before output lands below it" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var output = std.Io.Writer.Allocating.init(arena);
+    defer output.deinit();
+
+    var bar = input_bar.InputBar{};
+    var lock: @import("../core/type_ahead.zig").SpinLock = .{};
+    var buffer: [64]u8 = undefined;
+    var screen = input_bar.ScreenWriter.init(&output.writer, &bar, &lock, &buffer);
+
+    var indicator = testIndicator();
+    indicator.settled = false;
+
+    const previous_out = input_bar.global.out;
+    const previous_hook = input_bar.pre_write_hook;
+    defer input_bar.global.out = previous_out;
+    defer input_bar.pre_write_hook = previous_hook;
+    defer active = null;
+
+    input_bar.global.out = &output.writer;
+    input_bar.pre_write_hook = settleIfPending;
+    active = &indicator;
+
+    try screen.interface.writeAll("An answer\n");
+    try screen.interface.flush();
+
+    try std.testing.expectEqualStrings(
+        "\x1b[G\x1b[K\x1b[2mThinking...\x1b[0mAn answer\n",
+        output.written(),
+    );
+    try std.testing.expect(indicator.settled);
+}
+
+test "animated line settles to one row and is then deleted" {
+    const FakeScreen = @import("fake_screen.zig").FakeScreen;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var output = std.Io.Writer.Allocating.init(arena);
+    defer output.deinit();
+
+    try output.writer.writeAll("> prompt\r\n\n");
+    try renderFrame(&output.writer, 0);
+    try renderFrame(&output.writer, std.time.ns_per_s);
+    try renderSettled(&output.writer);
+    try output.writer.writeAll("\nThe answer");
+    try output.writer.writeAll("\nMore of the answer");
+
+    var indicator = testIndicator();
+    try indicator.finish(std.testing.io, &output.writer, 2, false, true, .done, 0.5);
+
+    var screen = FakeScreen{};
+    defer screen.deinit(arena);
+    try screen.feed(arena, output.written());
+    try std.testing.expectEqualStrings(
+        "> prompt\n\nThe answer\nMore of the answer\n\nThought for 0.50s (2026-10-23 10:15:00)",
+        try screen.toText(arena),
+    );
 }

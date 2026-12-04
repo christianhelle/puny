@@ -8,6 +8,11 @@ const SpinLock = @import("../core/type_ahead.zig").SpinLock;
 pub var global: InputBar = .{};
 pub var screen_lock: SpinLock = .{};
 
+/// Called under `screen_lock` before the screen writer emits its first byte,
+/// which is the last moment a status row above the cursor can be rewritten.
+/// Null when nothing is showing one.
+pub var pre_write_hook: ?*const fn () anyerror!void = null;
+
 /// The `>` input row pinned to the bottom of the terminal while the agent
 /// works. A scroll region keeps streamed output above it, with one empty row
 /// between the two.
@@ -168,6 +173,10 @@ pub const ScreenWriter = struct {
         const self: *ScreenWriter = @fieldParentPtr("interface", w);
         self.lock.lock();
         defer self.lock.unlock();
+
+        // Anything about to be written lands below the status row, so it is
+        // settled first, while the cursor is still on that row.
+        if (pre_write_hook) |hook| hook() catch {};
 
         const buffered = w.buffered();
         if (buffered.len > 0) {

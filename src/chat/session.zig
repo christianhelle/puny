@@ -676,6 +676,7 @@ fn deliverTypedLines(ctx: *ChatLoopContext, guard: *loop_guard.Guard) ![]const [
 /// shown until the reply or the tool calls it asked for are done.
 fn requestModel(ctx: *ChatLoopContext, guard: *loop_guard.Guard, guard_allocator: std.mem.Allocator) !chat.TurnResult {
     var thinking_indicator = indicator.ThinkingIndicator.init(ctx.io);
+    defer thinking_indicator.stopAnimation();
     try thinking_indicator.show(ctx.stdout_writer);
     return chat.runTurnWithMode(
         ctx.prov,
