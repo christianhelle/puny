@@ -2,6 +2,58 @@ const std = @import("std");
 const ansi = @import("ansi.zig");
 const terminal = @import("terminal.zig");
 const local_time = @import("../core/local_time.zig");
+const input_bar = @import("input_bar.zig");
+
+/// How long one spinner frame stays on screen.
+pub const frame_interval_ns: u64 = 90 * std.time.ns_per_ms;
+
+/// Frames the spinner cycles through. Braille dots read as a single moving
+/// cell and are one column wide, so the line never changes width.
+const frames = [_][]const u8{ "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" };
+
+/// Runs the spinner. Set once at startup: it needs a terminal on stdout to
+/// erase and rewrite its row, and no flow of output may be disturbed by it.
+pub var animate: bool = false;
+
+fn frameFor(elapsed_ns: u64) []const u8 {
+    const index = (elapsed_ns / frame_interval_ns) % frames.len;
+    return frames[@intCast(index)];
+}
+
+/// Elapsed time as a compact counter: nothing under a second, whole seconds
+/// under a minute, then minutes and seconds. Ticking faster than once a second
+/// would only add noise.
+fn formatElapsed(buf: []u8, elapsed_ns: u64) []const u8 {
+    const seconds = elapsed_ns / std.time.ns_per_s;
+    if (seconds == 0) return "";
+    var writer = std.Io.Writer.fixed(buf);
+    if (seconds < 60) {
+        writer.print("{d}s", .{seconds}) catch return "";
+    } else {
+        writer.print("{d}m {d}s", .{ seconds / 60, seconds % 60 }) catch return "";
+    }
+    return writer.buffered();
+}
+
+/// One animated frame, drawn over the row the indicator already occupies.
+pub fn renderFrame(writer: *std.Io.Writer, elapsed_ns: u64) !void {
+    var elapsed_buf: [24]u8 = undefined;
+    const elapsed = formatElapsed(&elapsed_buf, elapsed_ns);
+    try writer.writeAll(terminal.move_to_line_start);
+    try writer.writeAll(terminal.clear_to_end_of_line);
+    try writer.print(
+        "{s}{s} Thinking...{s}{s}{s}",
+        .{ ansi.dim, frameFor(elapsed_ns), if (elapsed.len > 0) " " else "", elapsed, ansi.reset },
+    );
+}
+
+/// The line the animation settles to once real output follows it: the same
+/// static text the indicator has always written, without frame or counter.
+pub fn renderSettled(writer: *std.Io.Writer) !void {
+    try writer.writeAll(terminal.move_to_line_start);
+    try writer.writeAll(terminal.clear_to_end_of_line);
+    try writer.print("{s}Thinking...{s}", .{ ansi.dim, ansi.reset });
+}
 
 pub const Status = enum {
     done,
@@ -274,4 +326,47 @@ test "finish leaves out the brackets when the local time is unavailable" {
     indicator.local_time = noLocalTime;
     try indicator.finish(std.testing.io, &output.writer, 0, false, false, .done, 1.5);
     try std.testing.expectEqualStrings("\x1b[G\x1b[K\x1b[2mThought for 1.50s\x1b[0m\n", output.written());
+}
+
+fn expectFrame(expected: []const u8, elapsed_ns: u64) !void {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var output = std.Io.Writer.Allocating.init(arena_state.allocator());
+    defer output.deinit();
+
+    try renderFrame(&output.writer, elapsed_ns);
+    try std.testing.expectEqualStrings(expected, output.written());
+}
+
+test "renderFrame rewrites the row with the first frame" {
+    try expectFrame("\x1b[G\x1b[K\x1b[2m⠋ Thinking...\x1b[0m", 0);
+}
+
+test "renderFrame advances a frame per interval" {
+    try expectFrame("\x1b[G\x1b[K\x1b[2m⠙ Thinking...\x1b[0m", frame_interval_ns);
+    try expectFrame("\x1b[G\x1b[K\x1b[2m⠋ Thinking...\x1b[0m", frame_interval_ns * frames.len);
+}
+
+test "renderFrame leaves the counter off under a second" {
+    try expectFrame("\x1b[G\x1b[K\x1b[2m⠴ Thinking...\x1b[0m", 500 * std.time.ns_per_ms);
+}
+
+test "renderFrame counts whole seconds past a second" {
+    try expectFrame("\x1b[G\x1b[K\x1b[2m⠙ Thinking... 1s\x1b[0m", std.time.ns_per_s);
+    try expectFrame("\x1b[G\x1b[K\x1b[2m⠴ Thinking... 59s\x1b[0m", 59 * std.time.ns_per_s);
+}
+
+test "renderFrame counts minutes past a minute" {
+    try expectFrame("\x1b[G\x1b[K\x1b[2m⠦ Thinking... 1m 0s\x1b[0m", 60 * std.time.ns_per_s);
+    try expectFrame("\x1b[G\x1b[K\x1b[2m⠇ Thinking... 2m 5s\x1b[0m", 125 * std.time.ns_per_s);
+}
+
+test "renderSettled writes the static line without a frame or counter" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var output = std.Io.Writer.Allocating.init(arena_state.allocator());
+    defer output.deinit();
+
+    try renderSettled(&output.writer);
+    try std.testing.expectEqualStrings("\x1b[G\x1b[K\x1b[2mThinking...\x1b[0m", output.written());
 }
