@@ -13,6 +13,10 @@ pub var screen_lock: SpinLock = .{};
 /// Null when nothing is showing one.
 pub var pre_write_hook: ?*const fn () anyerror!void = null;
 
+/// Serializes tests that swap `pre_write_hook` or `global.out`. Test files
+/// share one process, so the lock has to live where every file can reach it.
+pub var test_globals_lock: SpinLock = .{};
+
 /// The `>` input row pinned to the bottom of the terminal while the agent
 /// works. A scroll region keeps streamed output above it, with one empty row
 /// between the two.

@@ -130,6 +130,9 @@ pub const ThinkingIndicator = struct {
     /// Set once a frame has been drawn. Until then the row still reads exactly
     /// as `show` wrote it, so there is nothing to settle.
     painted: bool = false,
+    /// How long one frame stays up. Overridable so tests can animate without
+    /// waiting on the production cadence.
+    interval_ns: u64 = frame_interval_ns,
 
     pub fn init(io: std.Io) @This() {
         return .{
@@ -267,12 +270,14 @@ pub const ThinkingIndicator = struct {
 /// Animates the row until the request stops or output lands below it. Runs on
 /// its own thread because the request itself blocks waiting on the provider.
 fn run(self: *ThinkingIndicator, out: *std.Io.Writer) void {
+    const interval = @max(self.interval_ns, 1);
+    const slice = @max(@min(sleep_slice_ns, interval), 1);
     while (true) {
         var waited: u64 = 0;
-        while (waited < frame_interval_ns) {
+        while (waited < interval) {
             if (self.stop.load(.monotonic)) return;
-            self.io.sleep(.{ .nanoseconds = @intCast(sleep_slice_ns) }, .awake) catch return;
-            waited += sleep_slice_ns;
+            self.io.sleep(.{ .nanoseconds = @intCast(slice) }, .awake) catch return;
+            waited += slice;
         }
 
         // The lock makes a frame one write as far as the terminal is concerned,
@@ -498,10 +503,6 @@ test "finish leaves out the brackets when the local time is unavailable" {
     try std.testing.expectEqualStrings("\x1b[G\x1b[K\x1b[2mThought for 1.50s\x1b[0m\n", output.written());
 }
 
-/// Serializes the tests that swap the module-level settle hook, because they
-/// run in parallel with everything else in this file.
-var globals_test_lock = @import("../core/type_ahead.zig").SpinLock{};
-
 fn expectFrame(expected: []const u8, elapsed_ns: u64) !void {
     try expectFrameAtWidth(expected, elapsed_ns, null);
 }
@@ -590,8 +591,11 @@ test "the animator thread paints frames until it is stopped" {
     defer output.deinit();
 
     var indicator = testIndicator();
+    // A millisecond cadence makes one frame sure to land long before the
+    // stop, so a loaded runner cannot turn a wall-clock delay into a flake.
+    indicator.interval_ns = std.time.ns_per_ms;
     indicator.thread = try std.Thread.spawn(.{}, run, .{ &indicator, &output.writer });
-    std.Io.sleep(std.testing.io, .{ .nanoseconds = 350 * std.time.ns_per_ms }, .awake) catch {};
+    std.Io.sleep(std.testing.io, .{ .nanoseconds = 100 * std.time.ns_per_ms }, .awake) catch {};
     indicator.stopAnimation();
 
     const written = output.written();
@@ -602,8 +606,8 @@ test "the animator thread paints frames until it is stopped" {
 }
 
 test "the settle hook rewrites the row before output lands below it" {
-    globals_test_lock.lock();
-    defer globals_test_lock.unlock();
+    input_bar.test_globals_lock.lock();
+    defer input_bar.test_globals_lock.unlock();
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -653,8 +657,8 @@ test "the settle hook rewrites the row before output lands below it" {
 }
 
 test "finish on a failed stream settles the animated row" {
-    globals_test_lock.lock();
-    defer globals_test_lock.unlock();
+    input_bar.test_globals_lock.lock();
+    defer input_bar.test_globals_lock.unlock();
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     var output = std.Io.Writer.Allocating.init(arena_state.allocator());
@@ -675,8 +679,8 @@ test "finish on a failed stream settles the animated row" {
 }
 
 test "stopAnimation leaves an unpainted row alone" {
-    globals_test_lock.lock();
-    defer globals_test_lock.unlock();
+    input_bar.test_globals_lock.lock();
+    defer input_bar.test_globals_lock.unlock();
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     var output = std.Io.Writer.Allocating.init(arena_state.allocator());
@@ -707,8 +711,8 @@ test "paintFrame stops the animator when the flush fails" {
 }
 
 test "the settle hook keeps retrying when the rewrite fails" {
-    globals_test_lock.lock();
-    defer globals_test_lock.unlock();
+    input_bar.test_globals_lock.lock();
+    defer input_bar.test_globals_lock.unlock();
     var buffer: [256]u8 = undefined;
     var failing: std.Io.Writer = .{
         .buffer = &buffer,
@@ -735,8 +739,8 @@ test "the settle hook keeps retrying when the rewrite fails" {
 }
 
 test "show installs and then removes the animator" {
-    globals_test_lock.lock();
-    defer globals_test_lock.unlock();
+    input_bar.test_globals_lock.lock();
+    defer input_bar.test_globals_lock.unlock();
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     var output = std.Io.Writer.Allocating.init(arena_state.allocator());
