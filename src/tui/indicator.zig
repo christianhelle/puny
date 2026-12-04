@@ -123,12 +123,16 @@ pub const ThinkingIndicator = struct {
     /// request that owns it. Safe to call more than once.
     pub fn stopAnimation(self: *@This()) void {
         self.stop.store(true, .monotonic);
-        input_bar.screen_lock.lock();
-        defer input_bar.screen_lock.unlock();
-        if (active) |current| {
-            if (current == self) {
-                active = null;
-                input_bar.pre_write_hook = null;
+        {
+            // The lock is released before the join: the animator may be waiting
+            // for it inside a frame, and joining under it would deadlock.
+            input_bar.screen_lock.lock();
+            defer input_bar.screen_lock.unlock();
+            if (active) |current| {
+                if (current == self) {
+                    active = null;
+                    input_bar.pre_write_hook = null;
+                }
             }
         }
         if (self.thread) |thread| {
@@ -477,6 +481,24 @@ test "renderSettled writes the static line without a frame or counter" {
 
     try renderSettled(&output.writer);
     try std.testing.expectEqualStrings("\x1b[G\x1b[K\x1b[2mThinking...\x1b[0m", output.written());
+}
+
+test "the animator thread paints frames until it is stopped" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var output = std.Io.Writer.Allocating.init(arena_state.allocator());
+    defer output.deinit();
+
+    var indicator = testIndicator();
+    indicator.thread = try std.Thread.spawn(.{}, run, .{ &indicator, &output.writer });
+    std.Io.sleep(std.testing.io, .{ .nanoseconds = 350 * std.time.ns_per_ms }, .awake) catch {};
+    indicator.stopAnimation();
+
+    const written = output.written();
+    try std.testing.expect(std.mem.startsWith(u8, written, "\x1b[G\x1b[K\x1b[2m"));
+    try std.testing.expect(std.mem.indexOf(u8, written, " Thinking...") != null);
+    try std.testing.expect(std.mem.count(u8, written, "\x1b[G") >= 2);
+    try std.testing.expect(indicator.thread == null);
 }
 
 test "the settle hook rewrites the row before output lands below it" {
