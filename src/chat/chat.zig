@@ -181,6 +181,9 @@ pub fn runTurnWithMode(
 
         var tool_output_lines: usize = 0;
         var stop_after_batch = false;
+        // A nudge only counts once the model has seen it: the rest of the
+        // message that tripped is refused with the same nudge, not with a stop.
+        var nudged_this_batch = false;
         for (assistant_content.tool_calls.?) |tc| {
             try printToolCall(arena, stdout_writer, tc);
             try stdout_writer.flush();
@@ -191,10 +194,10 @@ pub fn runTurnWithMode(
             // is refused too.
             const verdict: loop_guard.Verdict = if (stop_after_batch)
                 .stop
-            else if (guard) |g|
-                g.observe(arena, tc.function.name, tc.function.arguments)
-            else
-                .proceed;
+            else if (guard) |g| blk: {
+                const seen = g.observe(arena, tc.function.name, tc.function.arguments);
+                break :blk if (nudged_this_batch and seen == .stop) .nudge else seen;
+            } else .proceed;
 
             if (verdict != .proceed) {
                 const result = switch (verdict) {
@@ -211,6 +214,7 @@ pub fn runTurnWithMode(
                     log.print("[TOOL_RESULT]\n{s}\n\n", .{result}) catch {};
                 }
                 if (verdict == .stop) stop_after_batch = true;
+                if (verdict == .nudge) nudged_this_batch = true;
                 continue;
             }
 
@@ -729,7 +733,7 @@ test "runTurn executes tool calls and appends tool results" {
     }
 }
 
-test "the repeat guard nudges a repeated call and stops the turn when it repeats again" {
+test "the repeat guard nudges a repeated call without ending the turn" {
     const mock = @import("../providers/mock.zig");
     var prov = provider.Provider{ .mock = mock.MockClient.init(std.testing.allocator, std.testing.io) };
     defer prov.deinit();
@@ -756,18 +760,59 @@ test "the repeat guard nudges a repeated call and stops the turn when it repeats
 
     const result = try runTurnWithMode(&prov, arena, std.testing.io, &output.writer, &session_stats, false, random, "mock-model", null, &messages, &.{}, null, null, &guard, .build);
 
+    try std.testing.expect(!result.turn_complete);
+    try std.testing.expect(!result.loop_stopped);
+    try std.testing.expectEqual(@as(usize, 12), messages.items.len);
+
+    // The mock asks for the same read ten times in one message. The first two
+    // run; the rest are refused with a nudge. None of them stops the turn,
+    // because the model has not seen the nudge yet.
+    const results = messages.items[2..];
+    try std.testing.expect(std.mem.indexOf(u8, results[0].tool.content, "Not run") == null);
+    try std.testing.expect(std.mem.indexOf(u8, results[1].tool.content, "Not run") == null);
+    for (results[2..]) |m| {
+        try std.testing.expect(std.mem.indexOf(u8, m.tool.content, "Not run") != null);
+        try std.testing.expect(std.mem.indexOf(u8, m.tool.content, "turn stopped") == null);
+    }
+}
+
+test "the repeat guard stops a turn that repeats itself after a nudge" {
+    const mock = @import("../providers/mock.zig");
+    var prov = provider.Provider{ .mock = mock.MockClient.init(std.testing.allocator, std.testing.io) };
+    defer prov.deinit();
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer output.deinit();
+
+    var session_stats = stats.SessionStats.init(std.testing.allocator, std.testing.io);
+    defer session_stats.deinit();
+
+    var random_source: std.Random.IoSource = .{ .io = std.testing.io };
+    const random = random_source.interface();
+
+    // A turn whose previous request already nudged this model.
+    var guard: loop_guard.Guard = .{};
+    defer guard.deinit(arena);
+    guard.nudged = true;
+
+    var messages = std.ArrayList(openai.Message).empty;
+    defer messages.deinit(arena);
+    try messages.append(arena, .{ .user = "read the file" });
+
+    const result = try runTurnWithMode(&prov, arena, std.testing.io, &output.writer, &session_stats, false, random, "mock-model", null, &messages, &.{}, null, null, &guard, .build);
+
     try std.testing.expect(result.turn_complete);
     try std.testing.expect(result.loop_stopped);
     try std.testing.expectEqual(@as(usize, 12), messages.items.len);
 
-    // The mock asks for the same read ten times in one message. The first two
-    // run, the third is refused with a nudge, the fourth stops the turn, and
-    // the rest of the batch is refused with the stop message.
     const results = messages.items[2..];
     try std.testing.expect(std.mem.indexOf(u8, results[0].tool.content, "Not run") == null);
     try std.testing.expect(std.mem.indexOf(u8, results[1].tool.content, "Not run") == null);
-    try std.testing.expect(std.mem.indexOf(u8, results[2].tool.content, "Not run") != null);
-    for (results[3..]) |m| {
+    for (results[2..]) |m| {
         try std.testing.expect(std.mem.indexOf(u8, m.tool.content, "turn stopped") != null);
     }
 }
