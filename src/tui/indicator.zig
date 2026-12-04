@@ -37,16 +37,18 @@ fn frameFor(elapsed_ns: u64) []const u8 {
 }
 
 /// Elapsed time as a compact counter: nothing under a second, whole seconds
-/// under a minute, then minutes and seconds. Ticking faster than once a second
-/// would only add noise.
+/// under a minute, then minutes and seconds, then hours and minutes. Ticking
+/// faster than once a second would only add noise.
 fn formatElapsed(buf: []u8, elapsed_ns: u64) []const u8 {
     const seconds = elapsed_ns / std.time.ns_per_s;
     if (seconds == 0) return "";
     var writer = std.Io.Writer.fixed(buf);
     if (seconds < 60) {
         writer.print("{d}s", .{seconds}) catch return "";
-    } else {
+    } else if (seconds < 3600) {
         writer.print("{d}m {d}s", .{ seconds / 60, seconds % 60 }) catch return "";
+    } else {
+        writer.print("{d}h {d}m", .{ seconds / 3600, seconds % 3600 / 60 }) catch return "";
     }
     return writer.buffered();
 }
@@ -133,6 +135,10 @@ pub const ThinkingIndicator = struct {
     /// How long one frame stays up. Overridable so tests can animate without
     /// waiting on the production cadence.
     interval_ns: u64 = frame_interval_ns,
+    /// Wall time to the last painted frame, captured when the row settles.
+    /// `finish` reports this instead of the provider's TTFT so the final
+    /// duration agrees with the counter the user watched.
+    settled_elapsed_ns: ?u64 = null,
 
     pub fn init(io: std.Io) @This() {
         return .{
@@ -159,6 +165,7 @@ pub const ThinkingIndicator = struct {
 
         self.settled = false;
         self.painted = false;
+        self.settled_elapsed_ns = null;
         self.stop.store(false, .monotonic);
 
         active = self;
@@ -201,8 +208,13 @@ pub const ThinkingIndicator = struct {
     fn settleRow(self: *@This()) void {
         if (!self.painted or self.settled) return;
         const out = input_bar.global.out orelse return;
+        const now = std.Io.Clock.Timestamp.now(self.io, .awake);
+        const elapsed_ns = self.start_time.raw.durationTo(now.raw).nanoseconds;
         renderSettled(out) catch return;
         out.flush() catch return;
+        // Read back by `finish`, so the final duration is the number the
+        // counter was showing rather than a second, differently measured one.
+        self.settled_elapsed_ns = if (elapsed_ns > 0) @intCast(elapsed_ns) else 0;
         self.settled = true;
     }
 
@@ -217,7 +229,9 @@ pub const ThinkingIndicator = struct {
         provider_ttft_seconds: ?f64,
     ) !void {
         self.stopAnimation();
-        const elapsed_seconds = if (provider_ttft_seconds) |ttft|
+        const elapsed_seconds = if (self.settled_elapsed_ns) |settled_ns|
+            @as(f64, @floatFromInt(settled_ns)) / std.time.ns_per_s
+        else if (provider_ttft_seconds) |ttft|
             ttft
         else blk: {
             const now = std.Io.Clock.Timestamp.now(io, .awake);
@@ -364,6 +378,30 @@ test "finish prints done message with provider ttft" {
     var indicator = testIndicator();
     try indicator.finish(std.testing.io, &output.writer, 0, false, false, .done, 1.5);
     try std.testing.expectEqualStrings("\x1b[G\x1b[K\x1b[2mThought for 1.50s (2026-10-23 10:15:00)\x1b[0m\n", output.written());
+}
+
+test "finish reports the settled counter instead of the provider ttft" {
+    input_bar.test_globals_lock.lock();
+    defer input_bar.test_globals_lock.unlock();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var output = std.Io.Writer.Allocating.init(arena_state.allocator());
+    defer output.deinit();
+
+    var indicator = testIndicator();
+    indicator.painted = true;
+    indicator.settled_elapsed_ns = 3 * std.time.ns_per_s;
+
+    const previous_out = input_bar.global.out;
+    defer input_bar.global.out = previous_out;
+    input_bar.global.out = null;
+
+    try indicator.finish(std.testing.io, &output.writer, 0, false, false, .done, 0.5);
+
+    try std.testing.expectEqualStrings(
+        "\x1b[G\x1b[K\x1b[2mThought for 3.00s (2026-10-23 10:15:00)\x1b[0m\n",
+        output.written(),
+    );
 }
 
 test "finish with streamed content deletes the indicator row" {
@@ -545,6 +583,10 @@ test "renderFrame counts whole seconds past a second" {
 test "renderFrame counts minutes past a minute" {
     try expectFrame("\x1b[G\x1b[K\x1b[2m⠦ Thinking... 1m 0s\x1b[0m", 60 * std.time.ns_per_s);
     try expectFrame("\x1b[G\x1b[K\x1b[2m⠇ Thinking... 2m 5s\x1b[0m", 125 * std.time.ns_per_s);
+}
+
+test "renderFrame counts hours past an hour" {
+    try expectFrame("\x1b[G\x1b[K\x1b[2m⠋ Thinking... 1h 15m\x1b[0m", 75 * 60 * std.time.ns_per_s);
 }
 
 test "renderFrame keeps the row while it leaves the last column free" {
