@@ -38,6 +38,9 @@ pub const MockKeyword = enum {
     fail,
     /// Trigger a tool call for reading a file.
     read,
+    /// Keep asking for the same read after every tool result, like a model
+    /// stuck in a loop, so the repeat guard can be exercised end to end.
+    loop,
     /// Trigger a tool call for searching.
     search,
     /// Trigger a tool call for shell execution.
@@ -154,6 +157,15 @@ pub const MockClient = struct {
 
     pub fn chatStreaming(self: *MockClient, request: openai.ChatRequest, callback: openai.StreamCallback) !void {
         const last_content = findLastUserMessage(request.messages);
+
+        // A model stuck on one call: every request asks for the same read, tool
+        // results included, so the repeat guard can be seen end to end.
+        if (isKeyword(last_content, .loop)) {
+            try callback.emit(.{ .tool_call_start = .{ .index = 0, .id = "mock_loop_call", .name = "read_file" } });
+            try callback.emit(.{ .tool_call_delta = .{ .index = 0, .arguments = "{\"path\":\".\"}" } });
+            try callback.emit(.{ .finish = "tool_calls" });
+            return;
+        }
 
         // If the last message is a tool result, respond with a plain completion
         // to avoid re-triggering tool call keywords from the original user message.
@@ -351,6 +363,7 @@ fn keywordToString(kw: MockKeyword) []const u8 {
         .timeout => "timeout",
         .fail => "fail",
         .read => "read",
+        .loop => "loop",
         .search => "search",
         .shell => "shell",
         .edit => "mockedit",
@@ -378,6 +391,7 @@ fn keywordHelp(kw: MockKeyword) []const u8 {
         .timeout => "Fails the request as if it timed out",
         .fail => "Fails the request",
         .read => "Calls the `read_file` tool",
+        .loop => "Calls the same `read_file` again after every tool result",
         .search => "Calls the `grep_search` tool",
         .shell => "Calls the `execute_shell` tool",
         .edit => "Calls the `write_file` tool once, to see a file diff",
