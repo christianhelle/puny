@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased Changes]
+
+### Features
+- Add a repeat guard for looping tool calls ([#257](https://github.com/christianhelle/puny/pull/257)) ([@christianhelle](https://github.com/christianhelle/))
+
+
 ## [v0.6.2](https://github.com/christianhelle/puny/releases/tag/v0.6.2) (2026-12-03)
 
 ### Features
