@@ -476,12 +476,16 @@ test "finish leaves out the brackets when the local time is unavailable" {
 var globals_test_lock = @import("../core/type_ahead.zig").SpinLock{};
 
 fn expectFrame(expected: []const u8, elapsed_ns: u64) !void {
+    try expectFrameAtWidth(expected, elapsed_ns, null);
+}
+
+fn expectFrameAtWidth(expected: []const u8, elapsed_ns: u64, available: ?usize) !void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     var output = std.Io.Writer.Allocating.init(arena_state.allocator());
     defer output.deinit();
 
-    try renderFrame(&output.writer, elapsed_ns);
+    try renderFrameFitting(&output.writer, elapsed_ns, available);
     try std.testing.expectEqualStrings(expected, output.written());
 }
 
@@ -515,6 +519,27 @@ test "renderFrame counts minutes past a minute" {
     try expectFrame("\x1b[G\x1b[K\x1b[2m⠇ Thinking... 2m 5s\x1b[0m", 125 * std.time.ns_per_s);
 }
 
+test "renderFrame keeps the row while it leaves the last column free" {
+    // "⠙ Thinking... 1s" is 16 cells, so 17 columns is the narrowest that
+    // leaves a spare column for the cursor.
+    try expectFrameAtWidth("\x1b[G\x1b[K\x1b[2m⠙ Thinking... 1s\x1b[0m", std.time.ns_per_s, 17);
+    // Without a counter the row is 13 cells and fits from 14 columns up.
+    try expectFrameAtWidth("\x1b[G\x1b[K\x1b[2m⠋ Thinking...\x1b[0m", 0, 14);
+}
+
+test "renderFrame falls back to the static row when the row would not fit" {
+    try expectFrameAtWidth("\x1b[G\x1b[K\x1b[2mThinking...\x1b[0m", std.time.ns_per_s, 16);
+    try expectFrameAtWidth("\x1b[G\x1b[K\x1b[2mThinking...\x1b[0m", 0, 13);
+    try expectFrameAtWidth("\x1b[G\x1b[K\x1b[2mThinking...\x1b[0m", 60 * std.time.ns_per_s, 18);
+}
+
+test "renderFrame re-checks the width so a resize is followed" {
+    // A narrow frame falls back to the static row, and the next frame on a
+    // wider terminal animates again without restarting the indicator.
+    try expectFrameAtWidth("\x1b[G\x1b[K\x1b[2mThinking...\x1b[0m", 60 * std.time.ns_per_s, 18);
+    try expectFrameAtWidth("\x1b[G\x1b[K\x1b[2m⠦ Thinking... 1m 0s\x1b[0m", 60 * std.time.ns_per_s, 30);
+}
+
 test "renderSettled writes the static line without a frame or counter" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -538,7 +563,7 @@ test "the animator thread paints frames until it is stopped" {
 
     const written = output.written();
     try std.testing.expect(std.mem.startsWith(u8, written, "\x1b[G\x1b[K\x1b[2m"));
-    try std.testing.expect(std.mem.indexOf(u8, written, " Thinking...") != null);
+    try std.testing.expect(std.mem.indexOf(u8, written, "Thinking...") != null);
     try std.testing.expect(std.mem.count(u8, written, "\x1b[G") >= 2);
     try std.testing.expect(indicator.thread == null);
 }
@@ -603,8 +628,8 @@ test "animated line settles to one row and is then deleted" {
     defer output.deinit();
 
     try output.writer.writeAll("> prompt\r\n\n");
-    try renderFrame(&output.writer, 0);
-    try renderFrame(&output.writer, std.time.ns_per_s);
+    try renderFrameFitting(&output.writer, 0, null);
+    try renderFrameFitting(&output.writer, std.time.ns_per_s, null);
     try renderSettled(&output.writer);
     try output.writer.writeAll("\nThe answer");
     try output.writer.writeAll("\nMore of the answer");
