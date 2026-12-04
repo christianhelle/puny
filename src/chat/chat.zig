@@ -191,13 +191,16 @@ pub fn runTurnWithMode(
             // A call refused by the guard stands in for the call's result, so
             // the assistant's call stays paired with an answer and nothing is
             // executed. Once the guard stops the turn, the rest of the batch
-            // is refused too.
+            // is refused too, and a nudge is latched for the rest of the batch
+            // even when a different call would otherwise be allowed to run.
             const verdict: loop_guard.Verdict = if (stop_after_batch)
                 .stop
-            else if (guard) |g| blk: {
-                const seen = g.observe(arena, tc.function.name, tc.function.arguments);
-                break :blk if (nudged_this_batch and seen == .stop) .nudge else seen;
-            } else .proceed;
+            else if (nudged_this_batch)
+                .nudge
+            else if (guard) |g|
+                g.observe(arena, tc.function.name, tc.function.arguments)
+            else
+                .proceed;
 
             if (verdict != .proceed) {
                 const result = switch (verdict) {
