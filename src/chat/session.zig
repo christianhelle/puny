@@ -26,6 +26,7 @@ const instructions = @import("../agents/instructions.zig");
 const sigint = @import("../core/sigint.zig");
 const skills = @import("../skills/skills.zig");
 const compact = @import("compact.zig");
+const loop_guard = @import("loop_guard.zig");
 const help = @import("../tui/help.zig");
 const cancel = @import("../core/cancel.zig");
 const TypeAhead = @import("../core/type_ahead.zig").TypeAhead;
@@ -670,7 +671,7 @@ fn deliverTypedLines(ctx: *ChatLoopContext) ![]const []const u8 {
 
 /// Sends the conversation to the model once, with the thinking indicator
 /// shown until the reply or the tool calls it asked for are done.
-fn requestModel(ctx: *ChatLoopContext) !chat.TurnResult {
+fn requestModel(ctx: *ChatLoopContext, guard: *loop_guard.Guard) !chat.TurnResult {
     var thinking_indicator = indicator.ThinkingIndicator.init(ctx.io);
     try thinking_indicator.show(ctx.stdout_writer);
     return chat.runTurnWithMode(
@@ -687,6 +688,7 @@ fn requestModel(ctx: *ChatLoopContext) !chat.TurnResult {
         ctx.activeToolDefinitions(),
         &thinking_indicator,
         if (ctx.chat_log) |log| log.writer else null,
+        guard,
         ctx.mode.*,
     ) catch |err| {
         try thinking_indicator.finish(ctx.io, ctx.stdout_writer, 0, false, false, .error_, null);
@@ -723,6 +725,12 @@ fn runTurn(ctx: *ChatLoopContext) !TurnReport {
     var tally: TurnTally = .{};
     var compaction_failed = false;
 
+    // One turn's repeat counts. A call made again with the same arguments and
+    // no change in between is a loop, so it is counted here and forgotten when
+    // the turn ends.
+    var guard: loop_guard.Guard = .{};
+    defer guard.deinit(ctx.messages_arena.allocator());
+
     // A one-shot run has no next prompt to type towards.
     if (!ctx.parsed.oneshot) {
         try ctx.stdout_writer.flush();
@@ -757,7 +765,7 @@ fn runTurn(ctx: *ChatLoopContext) !TurnReport {
         const at_request_limit = model_requests == max_model_requests_per_turn;
 
         const request_message_count = ctx.messages.items.len;
-        const result = try requestModel(ctx);
+        const result = try requestModel(ctx, &guard);
 
         if (result.was_cancelled) {
             turn_cancelled = true;
@@ -785,13 +793,17 @@ fn runTurn(ctx: *ChatLoopContext) !TurnReport {
         // At the request limit, typed lines wait for the next prompt rather
         // than joining a turn that cannot answer them.
         var delivered: []const []const u8 = &.{};
-        if (!at_request_limit and injectsTyped(
+        if (!at_request_limit and !result.loop_stopped and injectsTyped(
             ctx.parsed.oneshot,
             cancel.isCancelled(),
         )) {
             delivered = try deliverTypedLines(ctx);
         }
         turn_complete = loopFinished(result.turn_complete, delivered.len, model_requests);
+        if (result.loop_stopped) {
+            turn_incomplete = true;
+            try printNotice(ctx.stdout_writer, "{s}", .{loop_guard.stop_notice});
+        }
         if (at_request_limit and !result.turn_complete) {
             turn_incomplete = true;
             try printNotice(
