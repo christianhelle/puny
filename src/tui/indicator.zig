@@ -91,6 +91,9 @@ pub const ThinkingIndicator = struct {
     /// Set once the row is rewritten as static text. The animator may not draw
     /// after that, because the cursor is no longer on the indicator's row.
     settled: bool = false,
+    /// Set once a frame has been drawn. Until then the row still reads exactly
+    /// as `show` wrote it, so there is nothing to settle.
+    painted: bool = false,
 
     pub fn init(io: std.Io) @This() {
         return .{
@@ -109,14 +112,18 @@ pub const ThinkingIndicator = struct {
         const out = input_bar.global.out orelse return;
 
         self.settled = false;
+        self.painted = false;
         self.stop.store(false, .monotonic);
-        self.thread = std.Thread.spawn(.{}, run, .{ self, out }) catch null;
-        if (self.thread == null) return;
 
-        // Registered only once the row is on screen and a frame can follow, so
-        // the hook never settles a line the animator has not touched.
+        // Registered before the thread starts, so no frame can be drawn on a
+        // row the settle hook does not know about.
         active = self;
         input_bar.pre_write_hook = settleIfPending;
+        self.thread = std.Thread.spawn(.{}, run, .{ self, out }) catch null;
+        if (self.thread == null) {
+            input_bar.pre_write_hook = null;
+            active = null;
+        }
     }
 
     /// Stops the animator and forgets the indicator, so nothing outlives the
@@ -221,6 +228,7 @@ fn run(self: *ThinkingIndicator, out: *std.Io.Writer) void {
             return;
         }
         const painted = paintFrame(self, out);
+        if (painted) self.painted = true;
         input_bar.screen_lock.unlock();
         if (!painted) return;
     }
@@ -240,8 +248,11 @@ fn paintFrame(self: *const ThinkingIndicator, out: *std.Io.Writer) bool {
 fn settleIfPending() anyerror!void {
     const self = active orelse return;
     if (self.settled) return;
-    self.settled = true;
+    // Ends the animation even when no frame was drawn: the row still has to
+    // stop being the animator's target as soon as output lands below it.
     self.stop.store(true, .monotonic);
+    if (!self.painted) return;
+    self.settled = true;
     const out = input_bar.global.out orelse return;
     try renderSettled(out);
     try out.flush();
@@ -433,6 +444,10 @@ test "finish leaves out the brackets when the local time is unavailable" {
     try std.testing.expectEqualStrings("\x1b[G\x1b[K\x1b[2mThought for 1.50s\x1b[0m\n", output.written());
 }
 
+/// Serializes the tests that swap the module-level settle hook, because they
+/// run in parallel with everything else in this file.
+var globals_test_lock = @import("../core/type_ahead.zig").SpinLock{};
+
 fn expectFrame(expected: []const u8, elapsed_ns: u64) !void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -502,6 +517,8 @@ test "the animator thread paints frames until it is stopped" {
 }
 
 test "the settle hook rewrites the row before output lands below it" {
+    globals_test_lock.lock();
+    defer globals_test_lock.unlock();
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -514,6 +531,7 @@ test "the settle hook rewrites the row before output lands below it" {
     var screen = input_bar.ScreenWriter.init(&output.writer, &bar, &lock, &buffer);
 
     var indicator = testIndicator();
+    indicator.painted = true;
     indicator.settled = false;
 
     const previous_out = input_bar.global.out;
@@ -526,11 +544,24 @@ test "the settle hook rewrites the row before output lands below it" {
     input_bar.pre_write_hook = settleIfPending;
     active = &indicator;
 
+    // Before a frame exists the row is still exactly what `show` wrote, so the
+    // hook only stops the animation: a fast response stays byte for byte the
+    // same as an unanimated one.
+    indicator.painted = false;
+    try screen.interface.writeAll("unpainted\n");
+    try screen.interface.flush();
+    try std.testing.expectEqualStrings("unpainted\n", output.written());
+    try std.testing.expect(indicator.stop.load(.monotonic));
+
+    indicator.stop.store(false, .monotonic);
+    indicator.painted = true;
+    indicator.settled = false;
+
     try screen.interface.writeAll("An answer\n");
     try screen.interface.flush();
 
     try std.testing.expectEqualStrings(
-        "\x1b[G\x1b[K\x1b[2mThinking...\x1b[0mAn answer\n",
+        "unpainted\n\x1b[G\x1b[K\x1b[2mThinking...\x1b[0mAn answer\n",
         output.written(),
     );
     try std.testing.expect(indicator.settled);
