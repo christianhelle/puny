@@ -1089,6 +1089,7 @@ The mock provider returns canned responses and simulates tool calls based on key
 | `search`, `grep`, `find`   | Calls `grep_search` tool                      |
 | `shell`, `run`, `execute`  | Calls `execute_shell` tool                    |
 | `mockedit`                 | Calls `write_file` once, to see a file diff    |
+| `loop`                     | Calls the same `read_file` after every tool result, to see the repeat guard stop the turn |
 | `help`                     | Lists every prompt the mock understands, with descriptions |
 | `choice`                   | Calls `ask_user` tool with a database question |
 | `error`, `timeout`, `fail` | Simulates a network error                     |
