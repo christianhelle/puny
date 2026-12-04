@@ -22,9 +22,9 @@ pub fn resolveAnimate(no_spinner: bool, stdout_is_tty: bool) bool {
     return !no_spinner and stdout_is_tty;
 }
 
-/// The indicator currently showing its row, if any. Only ever written by the
-/// thread that owns the request; read under `input_bar.screen_lock` by the
-/// settle hook below.
+/// The indicator currently showing its row, if any. Written and read under
+/// `input_bar.screen_lock`, by the request thread when it starts and stops and
+/// by the settle hook before output lands below the row.
 var active: ?*ThinkingIndicator = null;
 
 /// How long the animator sleeps between checks for a stop, so `finish` never
@@ -148,12 +148,16 @@ pub const ThinkingIndicator = struct {
         if (!animate) return;
         const out = input_bar.global.out orelse return;
 
+        // Registered before the thread starts, so no frame can be drawn on a
+        // row the settle hook does not know about. The lock covers the shared
+        // state, which the animator and the hook read under it.
+        input_bar.screen_lock.lock();
+        defer input_bar.screen_lock.unlock();
+
         self.settled = false;
         self.painted = false;
         self.stop.store(false, .monotonic);
 
-        // Registered before the thread starts, so no frame can be drawn on a
-        // row the settle hook does not know about.
         active = self;
         input_bar.pre_write_hook = settleIfPending;
         self.thread = std.Thread.spawn(.{}, run, .{ self, out }) catch null;
