@@ -74,14 +74,18 @@ fn renderFrameFitting(writer: *std.Io.Writer, elapsed_ns: u64, available: ?usize
     // terminal in a pending-wrap state, so the next frame could land a row
     // down instead of rewriting this one.
     const counter_cells = if (elapsed.len > 0) 1 + text_width.displayWidth(elapsed) else 0;
-    const fits = if (available) |columns| row_cells + counter_cells < columns else true;
-    if (!fits) {
+    const label_fits = if (available) |columns| row_cells < columns else true;
+    const full_fits = if (available) |columns| row_cells + counter_cells < columns else true;
+    if (!label_fits) {
         try writeStaticLabel(writer);
         return;
     }
+    // The frame matters more than the count, so shed the counter before
+    // giving the animation up entirely.
+    const counter = if (full_fits) elapsed else "";
     try writer.print(
         "{s}{s} Thinking...{s}{s}{s}",
-        .{ ansi.dim, frameFor(elapsed_ns), if (elapsed.len > 0) " " else "", elapsed, ansi.reset },
+        .{ ansi.dim, frameFor(elapsed_ns), if (counter.len > 0) " " else "", counter, ansi.reset },
     );
 }
 
@@ -540,16 +544,22 @@ test "renderFrame keeps the row while it leaves the last column free" {
     try expectFrameAtWidth("\x1b[G\x1b[K\x1b[2m⠋ Thinking...\x1b[0m", 0, 14);
 }
 
-test "renderFrame falls back to the static row when the row would not fit" {
-    try expectFrameAtWidth("\x1b[G\x1b[K\x1b[2mThinking...\x1b[0m", std.time.ns_per_s, 16);
+test "renderFrame sheds the counter before the frame on a narrow terminal" {
+    // Frame and label take 13 cells; the counter goes first when the full row
+    // would reach the terminal's edge.
+    try expectFrameAtWidth("\x1b[G\x1b[K\x1b[2m⠙ Thinking...\x1b[0m", std.time.ns_per_s, 16);
+    try expectFrameAtWidth("\x1b[G\x1b[K\x1b[2m⠦ Thinking...\x1b[0m", 60 * std.time.ns_per_s, 18);
+}
+
+test "renderFrame falls back to the static row when the frame would not fit" {
     try expectFrameAtWidth("\x1b[G\x1b[K\x1b[2mThinking...\x1b[0m", 0, 13);
-    try expectFrameAtWidth("\x1b[G\x1b[K\x1b[2mThinking...\x1b[0m", 60 * std.time.ns_per_s, 18);
+    try expectFrameAtWidth("\x1b[G\x1b[K\x1b[2mThinking...\x1b[0m", std.time.ns_per_s, 13);
 }
 
 test "renderFrame re-checks the width so a resize is followed" {
-    // A narrow frame falls back to the static row, and the next frame on a
-    // wider terminal animates again without restarting the indicator.
-    try expectFrameAtWidth("\x1b[G\x1b[K\x1b[2mThinking...\x1b[0m", 60 * std.time.ns_per_s, 18);
+    // A narrow frame drops the counter, and the next frame on a wider terminal
+    // shows it again without restarting the indicator.
+    try expectFrameAtWidth("\x1b[G\x1b[K\x1b[2m⠦ Thinking...\x1b[0m", 60 * std.time.ns_per_s, 18);
     try expectFrameAtWidth("\x1b[G\x1b[K\x1b[2m⠦ Thinking... 1m 0s\x1b[0m", 60 * std.time.ns_per_s, 30);
 }
 

@@ -435,8 +435,9 @@ wait for the next prompt instead.
 While a request waits for the model, the `Thinking...` line carries a spinner and
 counts the seconds, so a slow model looks like work in progress instead of a hung
 terminal. It stops at the first output and settles back to plain `Thinking...`, and
-it only draws when stdout is a terminal: piped output never sees a frame. Use
-`--no-spinner` or `PUNY_NO_SPINNER=1` to turn it off.
+it only draws when stdout is a terminal: piped output never sees a frame. On a
+narrow terminal the counter is dropped first, then the frame, so the row fits.
+Use `--no-spinner` or `PUNY_NO_SPINNER=1` to turn it off.
 
 On POSIX terminals whose erase key is `Ctrl+H`, `Ctrl+Backspace` sends the same byte as `Backspace` and deletes a single character. Use `Alt+Backspace` or `Ctrl+W` there instead.
 
