@@ -281,7 +281,7 @@ pub fn writeHelp(writer: *std.Io.Writer) !void {
         \\      --prune                  Delete old sessions (use --session to keep one)
         \\      --chat-log               Log conversation to puny_chat.log
         \\      --no-skills              Disable skill loading entirely
-        \\      --no-spinner             Hide the spinner shown while the model thinks
+        \\      --no-spinner             Hide the spinner shown while the model thinks (default: shown in a terminal)
         \\      --debug                  Log HTTP requests and responses to puny_http.log
         \\  -U, --upgrade                Upgrade to the latest release
         \\      --force                  Force upgrade even if same version (use with --upgrade)
@@ -943,4 +943,13 @@ test "help text lists the diff flags" {
     defer out.deinit();
     try writeHelp(&out.writer);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "--diff, --no-diff") != null);
+}
+
+test "help text lists the spinner flag and its default" {
+    var out = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer out.deinit();
+    try writeHelp(&out.writer);
+    const text = out.written();
+    try std.testing.expect(std.mem.indexOf(u8, text, "--no-spinner") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "(default: shown in a terminal)") != null);
 }

@@ -935,7 +935,7 @@ sending another message carries on from where it stopped.
 | `PUNY_MODEL`                 | Default model identifier (overrides config)                                                         |
 | `PUNY_MOCK`                  | Set to `1` or `true` to enable mock provider                                                        |
 | `PUNY_NO_SKILLS`             | Set to `1` or `true` to disable skill loading                                                       |
-| `PUNY_NO_SPINNER`            | Set to `1` or `true` to hide the spinner shown while the model thinks                               |
+| `PUNY_NO_SPINNER`            | Set to `1`/`true` to hide the spinner, or `0`/`false` to show it (default: shown when stdout is a terminal) |
 | `PUNY_DIFF`                  | Set to `1`/`true` to always show file diffs, or `0`/`false` to hide them (default: shown in a terminal) |
 | `PUNY_SHOW_THINKING`         | Set to `1` or `true` to show reasoning output                                                       |
 | `GITHUB_COPILOT_OAUTH_TOKEN` | GitHub OAuth token for Copilot provider                                                             |
