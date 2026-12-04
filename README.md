@@ -29,8 +29,8 @@ and stays out of your way.
 
 ## Why fast and small matters
 
-Startup time ~1ms means Puny is always ready when you are — no spinner, no animations, no
-waiting. The ~1 MB binary and minimal memory footprint mean it runs comfortably on
+Startup time ~1ms means Puny is always ready when you are — no splash screen, no boot
+animation, no waiting. The ~1 MB binary and minimal memory footprint mean it runs comfortably on
 a Raspberry Pi, a slow remote server over SSH, or a cheap decade-old laptop.
 Every millisecond and megabyte is deliberate: there is no hidden runtime, no garbage collector,
 no Node.js dependencies, no JavaScript.
@@ -42,7 +42,7 @@ never try to be everything to everyone. It's a tool and will never take credit i
 by adding itself as a co-author to your commits. It will never try to be a platform, a framework,
 or a plugin ecosystem.
 
-Other coding agents include MCP, subagents, plugins, extensions, animations, and dozens
+Other coding agents include MCP, subagents, plugins, extensions, splash screens, and dozens
 of other features I never asked for. Puny does not. The feature set is limited to what
 I need to get results: read files, write files, run commands, search code, load skills,
 fetch web pages. If you want parallel work, run another instance.
@@ -431,6 +431,12 @@ slash commands only work at the prompt. If you cancel a turn with `Esc` `Esc` or
 fails, queued lines are not sent and appear in the next prompt for editing, along
 with anything you had not finished typing. During `--oneshot` runs, typed lines
 wait for the next prompt instead.
+
+While a request waits for the model, the `Thinking...` line carries a spinner and
+counts the seconds, so a slow model looks like work in progress instead of a hung
+terminal. It stops at the first output and settles back to plain `Thinking...`, and
+it only draws when stdout is a terminal: piped output never sees a frame. Use
+`--no-spinner` or `PUNY_NO_SPINNER=1` to turn it off.
 
 On POSIX terminals whose erase key is `Ctrl+H`, `Ctrl+Backspace` sends the same byte as `Backspace` and deletes a single character. Use `Alt+Backspace` or `Ctrl+W` there instead.
 
@@ -905,6 +911,7 @@ sending another message carries on from where it stopped.
 | `--reconfigure`                 | Re-run first-run setup and update config                                                                                                                                    |
 | `--diff`, `--no-diff`           | Show or hide a diff under file edits (default: shown in a terminal)                 
 | `--show-thinking`               | Show reasoning/thinking output from the model                                                                                                                               |
+| `--no-spinner`                  | Hide the spinner shown while the model thinks                                                                                                                               |
 | `--session <id>`                | Resume a previous session by UUID or unique prefix                                                                                                                          |
 | `--resume`                      | Resume the most recent session with a saved conversation                                                                                                                    |
 | `--prune`                       | Delete old sessions (use with `--session` to keep one)                                                                                                                      |
@@ -927,6 +934,7 @@ sending another message carries on from where it stopped.
 | `PUNY_MODEL`                 | Default model identifier (overrides config)                                                         |
 | `PUNY_MOCK`                  | Set to `1` or `true` to enable mock provider                                                        |
 | `PUNY_NO_SKILLS`             | Set to `1` or `true` to disable skill loading                                                       |
+| `PUNY_NO_SPINNER`            | Set to `1` or `true` to hide the spinner shown while the model thinks                               |
 | `PUNY_DIFF`                  | Set to `1`/`true` to always show file diffs, or `0`/`false` to hide them (default: shown in a terminal) |
 | `PUNY_SHOW_THINKING`         | Set to `1` or `true` to show reasoning output                                                       |
 | `GITHUB_COPILOT_OAUTH_TOKEN` | GitHub OAuth token for Copilot provider                                                             |
