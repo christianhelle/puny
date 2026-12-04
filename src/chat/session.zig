@@ -654,7 +654,7 @@ fn compactIfNearLimit(ctx: *ChatLoopContext, tally: *TurnTally) !?CompactOutcome
 
 /// Delivers lines the user typed while the model worked, recording each in
 /// the chat log and prompt history. Returns the lines delivered.
-fn deliverTypedLines(ctx: *ChatLoopContext) ![]const []const u8 {
+fn deliverTypedLines(ctx: *ChatLoopContext, guard: *loop_guard.Guard) ![]const []const u8 {
     const delivered = try injectTyped(
         ctx.messages_arena.allocator(),
         ctx.messages,
@@ -666,6 +666,9 @@ fn deliverTypedLines(ctx: *ChatLoopContext) ![]const []const u8 {
         try ctx.history.add(line);
         try ctx.history.save(ctx.io);
     }
+    // A line typed during the turn is a new instruction, not a loop: the
+    // model deserves a clean slate for it.
+    if (delivered.len > 0) guard.resetForNewInput();
     return delivered;
 }
 
@@ -797,7 +800,7 @@ fn runTurn(ctx: *ChatLoopContext) !TurnReport {
             ctx.parsed.oneshot,
             cancel.isCancelled(),
         )) {
-            delivered = try deliverTypedLines(ctx);
+            delivered = try deliverTypedLines(ctx, &guard);
         }
         turn_complete = loopFinished(result.turn_complete, delivered.len, model_requests);
         if (result.loop_stopped) {
