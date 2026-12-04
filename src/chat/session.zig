@@ -674,7 +674,7 @@ fn deliverTypedLines(ctx: *ChatLoopContext, guard: *loop_guard.Guard) ![]const [
 
 /// Sends the conversation to the model once, with the thinking indicator
 /// shown until the reply or the tool calls it asked for are done.
-fn requestModel(ctx: *ChatLoopContext, guard: *loop_guard.Guard) !chat.TurnResult {
+fn requestModel(ctx: *ChatLoopContext, guard: *loop_guard.Guard, guard_allocator: std.mem.Allocator) !chat.TurnResult {
     var thinking_indicator = indicator.ThinkingIndicator.init(ctx.io);
     try thinking_indicator.show(ctx.stdout_writer);
     return chat.runTurnWithMode(
@@ -692,6 +692,7 @@ fn requestModel(ctx: *ChatLoopContext, guard: *loop_guard.Guard) !chat.TurnResul
         &thinking_indicator,
         if (ctx.chat_log) |log| log.writer else null,
         guard,
+        guard_allocator,
         ctx.mode.*,
     ) catch |err| {
         try thinking_indicator.finish(ctx.io, ctx.stdout_writer, 0, false, false, .error_, null);
@@ -730,9 +731,13 @@ fn runTurn(ctx: *ChatLoopContext) !TurnReport {
 
     // One turn's repeat counts. A call made again with the same arguments and
     // no change in between is a loop, so it is counted here and forgotten when
-    // the turn ends.
+    // the turn ends. The counts must outlive `messages_arena`, which compaction
+    // reclaims in the middle of a turn.
+    var guard_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer guard_arena.deinit();
+    const guard_allocator = guard_arena.allocator();
     var guard: loop_guard.Guard = .{};
-    defer guard.deinit(ctx.messages_arena.allocator());
+    defer guard.deinit(guard_allocator);
 
     // A one-shot run has no next prompt to type towards.
     if (!ctx.parsed.oneshot) {
@@ -768,7 +773,7 @@ fn runTurn(ctx: *ChatLoopContext) !TurnReport {
         const at_request_limit = model_requests == max_model_requests_per_turn;
 
         const request_message_count = ctx.messages.items.len;
-        const result = try requestModel(ctx, &guard);
+        const result = try requestModel(ctx, &guard, guard_allocator);
 
         if (result.was_cancelled) {
             turn_cancelled = true;

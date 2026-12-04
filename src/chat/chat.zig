@@ -57,6 +57,7 @@ pub fn runTurn(
         indicator_opt,
         chat_log,
         null,
+        arena,
         .build,
     );
 }
@@ -92,6 +93,7 @@ pub fn runTurnWithMode(
     indicator_opt: ?*indicator.ThinkingIndicator,
     chat_log: ?*std.Io.Writer,
     guard: ?*loop_guard.Guard,
+    guard_allocator: std.mem.Allocator,
     mode: AgentMode,
 ) !TurnResult {
     const effective_effort = effectiveEffort(reasoning_effort, show_thinking, chat_log != null);
@@ -198,7 +200,7 @@ pub fn runTurnWithMode(
             else if (nudged_this_batch)
                 .nudge
             else if (guard) |g|
-                g.observe(arena, tc.function.name, tc.function.arguments)
+                g.observe(guard_allocator, tc.function.name, tc.function.arguments)
             else
                 .proceed;
 
@@ -223,7 +225,7 @@ pub fn runTurnWithMode(
 
             const run = try runTool(arena, io, stdout_writer, tc, mode, content_cursor_offset + tool_output_lines, terminal.terminalHeight());
             const result = run.result;
-            if (guard) |g| g.recordProgress(arena, tc.function.name, tc.function.arguments, result);
+            if (guard) |g| g.recordProgress(guard_allocator, tc.function.name, tc.function.arguments, result);
             tool_output_lines += tool_display.toolCallRows(tc.function.name, result) + run.diff_rows;
             try messages.append(arena, .{ .tool = .{ .tool_call_id = tc.id, .content = result } });
             if (chat_log) |log| {
@@ -761,7 +763,7 @@ test "the repeat guard nudges a repeated call without ending the turn" {
     defer messages.deinit(arena);
     try messages.append(arena, .{ .user = "read the file" });
 
-    const result = try runTurnWithMode(&prov, arena, std.testing.io, &output.writer, &session_stats, false, random, "mock-model", null, &messages, &.{}, null, null, &guard, .build);
+    const result = try runTurnWithMode(&prov, arena, std.testing.io, &output.writer, &session_stats, false, random, "mock-model", null, &messages, &.{}, null, null, &guard, arena, .build);
 
     try std.testing.expect(!result.turn_complete);
     try std.testing.expect(!result.loop_stopped);
@@ -806,7 +808,7 @@ test "the repeat guard stops a turn that repeats itself after a nudge" {
     defer messages.deinit(arena);
     try messages.append(arena, .{ .user = "read the file" });
 
-    const result = try runTurnWithMode(&prov, arena, std.testing.io, &output.writer, &session_stats, false, random, "mock-model", null, &messages, &.{}, null, null, &guard, .build);
+    const result = try runTurnWithMode(&prov, arena, std.testing.io, &output.writer, &session_stats, false, random, "mock-model", null, &messages, &.{}, null, null, &guard, arena, .build);
 
     try std.testing.expect(result.turn_complete);
     try std.testing.expect(result.loop_stopped);
