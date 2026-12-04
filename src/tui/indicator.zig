@@ -162,6 +162,10 @@ pub const ThinkingIndicator = struct {
             // for it inside a frame, and joining under it would deadlock.
             input_bar.screen_lock.lock();
             defer input_bar.screen_lock.unlock();
+            // Every exit path ends here, including a failed stream that never
+            // rewrote its row: leaving a live-looking frame behind is the
+            // hung-terminal symptom this feature exists to remove.
+            self.settleRow();
             if (active) |current| {
                 if (current == self) {
                     active = null;
@@ -173,6 +177,16 @@ pub const ThinkingIndicator = struct {
             thread.join();
             self.thread = null;
         }
+    }
+
+    /// Rewrites a painted row as plain, static text. Runs under
+    /// `input_bar.screen_lock`, so no frame can land after the rewrite.
+    fn settleRow(self: *@This()) void {
+        if (!self.painted or self.settled) return;
+        const out = input_bar.global.out orelse return;
+        renderSettled(out) catch return;
+        out.flush() catch return;
+        self.settled = true;
     }
 
     pub fn finish(
@@ -617,6 +631,49 @@ test "the settle hook rewrites the row before output lands below it" {
         output.written(),
     );
     try std.testing.expect(indicator.settled);
+}
+
+test "finish on a failed stream settles the animated row" {
+    globals_test_lock.lock();
+    defer globals_test_lock.unlock();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var output = std.Io.Writer.Allocating.init(arena_state.allocator());
+    defer output.deinit();
+
+    var indicator = testIndicator();
+    indicator.painted = true;
+    indicator.settled = false;
+
+    const previous_out = input_bar.global.out;
+    defer input_bar.global.out = previous_out;
+    input_bar.global.out = &output.writer;
+
+    try indicator.finish(std.testing.io, &output.writer, 0, false, true, .error_, null);
+
+    try std.testing.expectEqualStrings("\x1b[G\x1b[K\x1b[2mThinking...\x1b[0m", output.written());
+    try std.testing.expect(indicator.settled);
+}
+
+test "stopAnimation leaves an unpainted row alone" {
+    globals_test_lock.lock();
+    defer globals_test_lock.unlock();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var output = std.Io.Writer.Allocating.init(arena_state.allocator());
+    defer output.deinit();
+
+    var indicator = testIndicator();
+    indicator.painted = false;
+
+    const previous_out = input_bar.global.out;
+    defer input_bar.global.out = previous_out;
+    input_bar.global.out = &output.writer;
+
+    indicator.stopAnimation();
+
+    try std.testing.expectEqualStrings("", output.written());
+    try std.testing.expect(!indicator.settled);
 }
 
 test "animated line settles to one row and is then deleted" {
