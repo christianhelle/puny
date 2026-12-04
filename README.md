@@ -29,8 +29,8 @@ and stays out of your way.
 
 ## Why fast and small matters
 
-Startup time ~1ms means Puny is always ready when you are — no splash screen, no boot
-animation, no waiting. The ~1 MB binary and minimal memory footprint mean it runs comfortably on
+Startup time ~1ms means Puny is always ready when you are — no boot delay, no waiting for an
+app to load. The ~1 MB binary and minimal memory footprint mean it runs comfortably on
 a Raspberry Pi, a slow remote server over SSH, or a cheap decade-old laptop.
 Every millisecond and megabyte is deliberate: there is no hidden runtime, no garbage collector,
 no Node.js dependencies, no JavaScript.
@@ -42,7 +42,7 @@ never try to be everything to everyone. It's a tool and will never take credit i
 by adding itself as a co-author to your commits. It will never try to be a platform, a framework,
 or a plugin ecosystem.
 
-Other coding agents include MCP, subagents, plugins, extensions, splash screens, and dozens
+Other coding agents include MCP, subagents, plugins, extensions, and dozens
 of other features I never asked for. Puny does not. The feature set is limited to what
 I need to get results: read files, write files, run commands, search code, load skills,
 fetch web pages. If you want parallel work, run another instance.
