@@ -357,6 +357,12 @@ fn testIndicator() ThinkingIndicator {
 }
 
 test "show writes a thinking hint" {
+    input_bar.test_globals_lock.lock();
+    defer input_bar.test_globals_lock.unlock();
+    const previous_animate = animate;
+    defer animate = previous_animate;
+    animate = false;
+
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
