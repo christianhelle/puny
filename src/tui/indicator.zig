@@ -279,7 +279,9 @@ fn paintFrame(self: *const ThinkingIndicator, out: *std.Io.Writer) bool {
     const now = std.Io.Clock.Timestamp.now(self.io, .awake);
     const elapsed = self.start_time.raw.durationTo(now.raw).nanoseconds;
     renderFrame(out, if (elapsed > 0) @intCast(elapsed) else 0) catch return false;
-    out.flush() catch {};
+    // A flush that fails means the frame never reached the terminal, so stop
+    // rather than loop against a dead descriptor.
+    out.flush() catch return false;
     return true;
 }
 
@@ -293,10 +295,7 @@ fn settleIfPending() anyerror!void {
     // stop being the animator's target as soon as output lands below it.
     self.stop.store(true, .monotonic);
     if (!self.painted) return;
-    self.settled = true;
-    const out = input_bar.global.out orelse return;
-    try renderSettled(out);
-    try out.flush();
+    self.settleRow();
 }
 
 fn formatThought(buf: []u8, elapsed_seconds: f64, time_of_day: []const u8) ![]const u8 {
@@ -674,6 +673,45 @@ test "stopAnimation leaves an unpainted row alone" {
 
     try std.testing.expectEqualStrings("", output.written());
     try std.testing.expect(!indicator.settled);
+}
+
+test "paintFrame stops the animator when the flush fails" {
+    var buffer: [256]u8 = undefined;
+    var failing: std.Io.Writer = .{
+        .buffer = &buffer,
+        .vtable = &.{ .drain = std.Io.Writer.failingDrain },
+    };
+
+    var indicator = testIndicator();
+    try std.testing.expect(!paintFrame(&indicator, &failing));
+}
+
+test "the settle hook keeps retrying when the rewrite fails" {
+    globals_test_lock.lock();
+    defer globals_test_lock.unlock();
+    var buffer: [256]u8 = undefined;
+    var failing: std.Io.Writer = .{
+        .buffer = &buffer,
+        .vtable = &.{ .drain = std.Io.Writer.failingDrain },
+    };
+
+    var indicator = testIndicator();
+    indicator.painted = true;
+
+    const previous_out = input_bar.global.out;
+    const previous_hook = input_bar.pre_write_hook;
+    defer input_bar.global.out = previous_out;
+    defer input_bar.pre_write_hook = previous_hook;
+    defer active = null;
+
+    input_bar.global.out = &failing;
+    input_bar.pre_write_hook = settleIfPending;
+    active = &indicator;
+
+    settleIfPending() catch {};
+
+    try std.testing.expect(!indicator.settled);
+    try std.testing.expect(indicator.stop.load(.monotonic));
 }
 
 test "animated line settles to one row and is then deleted" {
