@@ -15,6 +15,12 @@ const frames = [_][]const u8{ "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "
 /// erase and rewrite its row, and no flow of output may be disturbed by it.
 pub var animate: bool = false;
 
+/// The spinner only draws on a terminal, and `--no-spinner` turns it off
+/// there. Piped output never gets it.
+pub fn resolveAnimate(no_spinner: bool, stdout_is_tty: bool) bool {
+    return !no_spinner and stdout_is_tty;
+}
+
 /// The indicator currently showing its row, if any. Only ever written by the
 /// thread that owns the request; read under `input_bar.screen_lock` by the
 /// settle hook below.
@@ -435,6 +441,13 @@ fn expectFrame(expected: []const u8, elapsed_ns: u64) !void {
 
 test "renderFrame rewrites the row with the first frame" {
     try expectFrame("\x1b[G\x1b[K\x1b[2m⠋ Thinking...\x1b[0m", 0);
+}
+
+test "resolveAnimate needs a terminal and no --no-spinner" {
+    try std.testing.expect(resolveAnimate(false, true));
+    try std.testing.expect(!resolveAnimate(true, true));
+    try std.testing.expect(!resolveAnimate(false, false));
+    try std.testing.expect(!resolveAnimate(true, false));
 }
 
 test "renderFrame advances a frame per interval" {
