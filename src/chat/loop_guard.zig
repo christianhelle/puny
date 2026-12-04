@@ -92,6 +92,7 @@ pub fn madeProgress(tool_name: []const u8, result: []const u8) bool {
     if (!isProgressTool(tool_name)) return false;
     const failure_prefixes = [_][]const u8{
         "Tool ",
+        "Unknown tool",
         "No match found",
         "Multiple matches found",
         "old_string must not be empty",
@@ -365,6 +366,7 @@ test "madeProgress recognizes successful writes and rejects failures" {
     try std.testing.expect(!madeProgress("read_file", "content"));
 
     try std.testing.expect(!madeProgress("write_file", "Tool write_file failed: AccessDenied"));
+    try std.testing.expect(!madeProgress("write_file", "Unknown tool: write_file"));
     try std.testing.expect(!madeProgress("edit_file", "No match found for old_string."));
     try std.testing.expect(!madeProgress("edit_file", "Multiple matches found for old_string. Make it unique or set replace_all to true."));
     try std.testing.expect(!madeProgress("edit_file", "old_string must not be empty."));
