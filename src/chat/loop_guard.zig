@@ -222,7 +222,7 @@ fn lessThanString(_: void, a: []const u8, b: []const u8) bool {
 }
 
 fn updateTag(hasher: *std.hash.Wyhash, tag: Tag) void {
-    hasher.update(&[_]u8{@intFromEnum(tag)});
+    hasher.update(&[_]u8{@backingInt(tag)});
 }
 
 fn updateInt(hasher: *std.hash.Wyhash, value: u64) void {
