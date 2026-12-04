@@ -1,6 +1,7 @@
 const std = @import("std");
 const ansi = @import("ansi.zig");
 const terminal = @import("terminal.zig");
+const text_width = @import("markdown/width.zig");
 const local_time = @import("../core/local_time.zig");
 const input_bar = @import("input_bar.zig");
 
@@ -51,15 +52,41 @@ fn formatElapsed(buf: []u8, elapsed_ns: u64) []const u8 {
 }
 
 /// One animated frame, drawn over the row the indicator already occupies.
+/// Measures the terminal every frame, so a resize narrow enough to push the
+/// row past the edge falls back to the static line on the next frame.
 pub fn renderFrame(writer: *std.Io.Writer, elapsed_ns: u64) !void {
+    try renderFrameFitting(writer, elapsed_ns, terminal.terminalWidth());
+}
+
+/// Cells the frame, its space, and the label take: a braille cell is one
+/// column wide and the label is plain ASCII.
+const row_cells = 1 + " Thinking...".len;
+
+/// Draws the animated row when it fits in `available` columns, and the static
+/// row when the frame and counter would reach the terminal's edge. A null
+/// width means the terminal could not report one, so the full row is drawn.
+fn renderFrameFitting(writer: *std.Io.Writer, elapsed_ns: u64, available: ?usize) !void {
     var elapsed_buf: [24]u8 = undefined;
     const elapsed = formatElapsed(&elapsed_buf, elapsed_ns);
     try writer.writeAll(terminal.move_to_line_start);
     try writer.writeAll(terminal.clear_to_end_of_line);
+    // Keep one column spare: a row that reaches the last column leaves the
+    // terminal in a pending-wrap state, so the next frame could land a row
+    // down instead of rewriting this one.
+    const counter_cells = if (elapsed.len > 0) 1 + text_width.displayWidth(elapsed) else 0;
+    const fits = if (available) |columns| row_cells + counter_cells < columns else true;
+    if (!fits) {
+        try writeStaticLabel(writer);
+        return;
+    }
     try writer.print(
         "{s}{s} Thinking...{s}{s}{s}",
         .{ ansi.dim, frameFor(elapsed_ns), if (elapsed.len > 0) " " else "", elapsed, ansi.reset },
     );
+}
+
+fn writeStaticLabel(writer: *std.Io.Writer) !void {
+    try writer.print("{s}Thinking...{s}", .{ ansi.dim, ansi.reset });
 }
 
 /// The line the animation settles to once real output follows it: the same
@@ -67,7 +94,7 @@ pub fn renderFrame(writer: *std.Io.Writer, elapsed_ns: u64) !void {
 pub fn renderSettled(writer: *std.Io.Writer) !void {
     try writer.writeAll(terminal.move_to_line_start);
     try writer.writeAll(terminal.clear_to_end_of_line);
-    try writer.print("{s}Thinking...{s}", .{ ansi.dim, ansi.reset });
+    try writeStaticLabel(writer);
 }
 
 pub const Status = enum {
