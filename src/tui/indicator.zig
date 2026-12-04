@@ -58,9 +58,14 @@ pub fn renderFrame(writer: *std.Io.Writer, elapsed_ns: u64) !void {
     try renderFrameFitting(writer, elapsed_ns, terminal.terminalWidth());
 }
 
-/// Cells the frame, its space, and the label take: a braille cell is one
-/// column wide and the label is plain ASCII.
-const row_cells = 1 + " Thinking...".len;
+/// The word the row has always shown, shared by the static and animated rows
+/// and by the cell count that decides whether either fits.
+const label = "Thinking...";
+
+/// Cells the frame, its space, and the label take: the frame is measured with
+/// the same width table as the counter, so an ambiguous-width glyph cannot
+/// break the spare-column rule.
+const row_cells = text_width.displayWidth(frames[0]) + 1 + text_width.displayWidth(label);
 
 /// Draws the animated row when it fits in `available` columns, and the static
 /// row when the frame and counter would reach the terminal's edge. A null
@@ -84,13 +89,13 @@ fn renderFrameFitting(writer: *std.Io.Writer, elapsed_ns: u64, available: ?usize
     // giving the animation up entirely.
     const counter = if (full_fits) elapsed else "";
     try writer.print(
-        "{s}{s} Thinking...{s}{s}{s}",
-        .{ ansi.dim, frameFor(elapsed_ns), if (counter.len > 0) " " else "", counter, ansi.reset },
+        "{s}{s} {s}{s}{s}{s}",
+        .{ ansi.dim, frameFor(elapsed_ns), label, if (counter.len > 0) " " else "", counter, ansi.reset },
     );
 }
 
 fn writeStaticLabel(writer: *std.Io.Writer) !void {
-    try writer.print("{s}Thinking...{s}", .{ ansi.dim, ansi.reset });
+    try writer.print("{s}{s}{s}", .{ ansi.dim, label, ansi.reset });
 }
 
 /// The line the animation settles to once real output follows it: the same
@@ -137,7 +142,8 @@ pub const ThinkingIndicator = struct {
         // Output before the indicator ends its own line, so one newline leaves
         // a single blank line above it. This is also what an animated line
         // settles back to, so a response too fast to see a frame costs nothing.
-        try writer.print("\n{s}Thinking...{s}", .{ ansi.dim, ansi.reset });
+        try writer.writeAll("\n");
+        try writeStaticLabel(writer);
         try writer.flush();
         if (!animate) return;
         const out = input_bar.global.out orelse return;
