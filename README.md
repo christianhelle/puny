@@ -875,6 +875,12 @@ Each change shows two lines of context, and a diff is cut off after 20 rows with
 
 Tools execute **automatically without confirmation**. This includes file writes (which overwrite files) and shell commands (which run arbitrary commands). Only run Puny in directories where you are comfortable with the model making changes.
 
+Puny also refuses to let a model loop forever. When it calls the same tool with the
+same arguments three times in one turn and nothing has changed in between, that call
+is not run: the model gets a message telling it to change approach or answer with
+what it has. If it repeats itself again, the turn stops. The conversation is kept, so
+sending another message carries on from where it stopped.
+
 ## Reference
 
 ### CLI options
