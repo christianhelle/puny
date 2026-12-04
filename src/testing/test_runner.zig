@@ -94,6 +94,9 @@ test "include chat.chat tests" {
     _ = @import("../chat/chat.zig");
     _ = @import("../chat/accumulator.zig");
 }
+test "include chat.loop_guard tests" {
+    _ = @import("../chat/loop_guard.zig");
+}
 test "include chat.stats tests" {
     _ = @import("../chat/stats.zig");
 }

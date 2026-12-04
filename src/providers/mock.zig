@@ -38,6 +38,9 @@ pub const MockKeyword = enum {
     fail,
     /// Trigger a tool call for reading a file.
     read,
+    /// Keep asking for the same read after every tool result, like a model
+    /// stuck in a loop, so the repeat guard can be exercised end to end.
+    loop,
     /// Trigger a tool call for searching.
     search,
     /// Trigger a tool call for shell execution.
@@ -155,17 +158,7 @@ pub const MockClient = struct {
     pub fn chatStreaming(self: *MockClient, request: openai.ChatRequest, callback: openai.StreamCallback) !void {
         const last_content = findLastUserMessage(request.messages);
 
-        // If the last message is a tool result, respond with a plain completion
-        // to avoid re-triggering tool call keywords from the original user message.
-        if (isToolResultMessage(request.messages)) {
-            const result = request.messages[request.messages.len - 1].tool;
-            if (std.mem.eql(u8, result.tool_call_id, choice_call_id)) {
-                return respondWithAnswer(callback, result.content);
-            }
-            return respondWithCompletion(callback);
-        }
-
-        // Check for error/timeout/fail first (highest priority)
+        // Check for error/timeout/fail first (highest priority).
         if (isKeyword(last_content, .err) or isKeyword(last_content, .timeout) or isKeyword(last_content, .fail)) {
             return error.ResponseError;
         }
@@ -176,6 +169,25 @@ pub const MockClient = struct {
             var speed: MockSpeed = .normal;
             if (isKeyword(last_content, .fast)) speed = .instant;
             return respondWithHelp(callback, speed, self.io);
+        }
+
+        // A model stuck on one call: every request asks for the same read, tool
+        // results included, so the repeat guard can be seen end to end.
+        if (isKeyword(last_content, .loop)) {
+            try callback.emit(.{ .tool_call_start = .{ .index = 0, .id = "mock_loop_call", .name = "read_file" } });
+            try callback.emit(.{ .tool_call_delta = .{ .index = 0, .arguments = "{\"path\":\".\"}" } });
+            try callback.emit(.{ .finish = "tool_calls" });
+            return;
+        }
+
+        // If the last message is a tool result, respond with a plain completion
+        // to avoid re-triggering tool call keywords from the original user message.
+        if (isToolResultMessage(request.messages)) {
+            const result = request.messages[request.messages.len - 1].tool;
+            if (std.mem.eql(u8, result.tool_call_id, choice_call_id)) {
+                return respondWithAnswer(callback, result.content);
+            }
+            return respondWithCompletion(callback);
         }
 
         // Check for tool call keywords
@@ -351,6 +363,7 @@ fn keywordToString(kw: MockKeyword) []const u8 {
         .timeout => "timeout",
         .fail => "fail",
         .read => "read",
+        .loop => "loop",
         .search => "search",
         .shell => "shell",
         .edit => "mockedit",
@@ -378,6 +391,7 @@ fn keywordHelp(kw: MockKeyword) []const u8 {
         .timeout => "Fails the request as if it timed out",
         .fail => "Fails the request",
         .read => "Calls the `read_file` tool",
+        .loop => "Calls the same `read_file` again after every tool result",
         .search => "Calls the `grep_search` tool",
         .shell => "Calls the `execute_shell` tool",
         .edit => "Calls the `write_file` tool once, to see a file diff",
@@ -1393,4 +1407,44 @@ test "help does not start a tool call" {
     };
     try mock_client.chatStreaming(request, rec.callback());
     try std.testing.expectEqual(@as(usize, 0), countTag(rec.events.items, .tool_call_start));
+}
+
+test "error and help win over the loop prompt" {
+    var mock_client = MockClient.init(std.testing.allocator, std.testing.io);
+    defer mock_client.deinit();
+    var rec = recorder(std.testing.allocator);
+    defer rec.events.deinit(std.testing.allocator);
+
+    try std.testing.expectError(error.ResponseError, mock_client.chatStreaming(.{
+        .model = "mock-model",
+        .messages = &.{.{ .user = "loop error" }},
+        .tools = &.{},
+    }, rec.callback()));
+
+    try mock_client.chatStreaming(.{
+        .model = "mock-model",
+        .messages = &.{.{ .user = "help loop" }},
+        .tools = &.{},
+    }, rec.callback());
+    try std.testing.expectEqual(@as(usize, 0), countTag(rec.events.items, .tool_call_start));
+    try expectFinish(rec.events.items, "stop");
+}
+
+test "the loop prompt repeats after a tool result" {
+    var mock_client = MockClient.init(std.testing.allocator, std.testing.io);
+    defer mock_client.deinit();
+    var rec = recorder(std.testing.allocator);
+    defer rec.events.deinit(std.testing.allocator);
+
+    const request = openai.ChatRequest{
+        .model = "mock-model",
+        .messages = &.{
+            .{ .user = "loop" },
+            .{ .tool = .{ .tool_call_id = "call_1", .content = "file contents" } },
+        },
+        .tools = &.{},
+    };
+    try mock_client.chatStreaming(request, rec.callback());
+    try std.testing.expectEqual(@as(usize, 1), countTag(rec.events.items, .tool_call_start));
+    try expectFinish(rec.events.items, "tool_calls");
 }

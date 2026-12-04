@@ -24,6 +24,18 @@
     "not_expect": []
   },
   {
+    "name": "Repeat guard refuses a repeated tool call without ending the turn",
+    "args": ["--mock", "--model", "mock-model", "--prompt", "read the code", "--oneshot"],
+    "expect": ["Reading", "not run: repeated call", "Tool executed"],
+    "not_expect": ["not run: turn stopped", "Stopped: the model repeated"]
+  },
+  {
+    "name": "Repeat guard stops a turn that repeats itself after a nudge",
+    "args": ["--mock", "--model", "mock-model", "--prompt", "loop the tool calls", "--oneshot"],
+    "expect": ["not run: repeated call", "not run: turn stopped", "Stopped: the model repeated a tool call after being warned."],
+    "not_expect": []
+  },
+  {
     "name": "Error does not produce content",
     "args": ["--mock", "--model", "mock-model", "--prompt", "trigger an error", "--oneshot"],
     "expect": ["Chat failed"],

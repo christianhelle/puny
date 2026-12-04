@@ -9,6 +9,7 @@ const provider = @import("../providers/provider.zig");
 const tools = @import("../tools/root.zig");
 const tool_display = @import("display.zig");
 const diff_view = @import("diff_view.zig");
+const loop_guard = @import("loop_guard.zig");
 const usage_estimator = @import("usage.zig");
 const accumulator = @import("accumulator.zig");
 const AgentMode = @import("../core/mode.zig").AgentMode;
@@ -22,6 +23,8 @@ pub const TurnResult = struct {
     usage_estimated: bool = false,
     was_cancelled: bool = false,
     had_error: bool = false,
+    /// The repeat guard ended the turn before the model finished.
+    loop_stopped: bool = false,
 };
 
 pub fn runTurn(
@@ -53,6 +56,8 @@ pub fn runTurn(
         tool_definitions,
         indicator_opt,
         chat_log,
+        null,
+        arena,
         .build,
     );
 }
@@ -87,6 +92,8 @@ pub fn runTurnWithMode(
     tool_definitions: []const openai.ToolDefinition,
     indicator_opt: ?*indicator.ThinkingIndicator,
     chat_log: ?*std.Io.Writer,
+    guard: ?*loop_guard.Guard,
+    guard_allocator: std.mem.Allocator,
     mode: AgentMode,
 ) !TurnResult {
     const effective_effort = effectiveEffort(reasoning_effort, show_thinking, chat_log != null);
@@ -175,11 +182,50 @@ pub fn runTurnWithMode(
         try acc.finishReasoning();
 
         var tool_output_lines: usize = 0;
+        var stop_after_batch = false;
+        // A nudge only counts once the model has seen it: the rest of the
+        // message that tripped is refused with the same nudge, not with a stop.
+        var nudged_this_batch = false;
         for (assistant_content.tool_calls.?) |tc| {
             try printToolCall(arena, stdout_writer, tc);
             try stdout_writer.flush();
+
+            // A call refused by the guard stands in for the call's result, so
+            // the assistant's call stays paired with an answer and nothing is
+            // executed. Once the guard stops the turn, the rest of the batch
+            // is refused too, and a nudge is latched for the rest of the batch
+            // even when a different call would otherwise be allowed to run.
+            const verdict: loop_guard.Verdict = if (stop_after_batch)
+                .stop
+            else if (nudged_this_batch)
+                .nudge
+            else if (guard) |g|
+                g.observe(guard_allocator, tc.function.name, tc.function.arguments)
+            else
+                .proceed;
+
+            if (verdict != .proceed) {
+                const result = switch (verdict) {
+                    .nudge => try loop_guard.nudgeMessage(arena, tc.function.name),
+                    .stop => try loop_guard.stopMessage(arena, tc.function.name),
+                    .proceed => unreachable,
+                };
+                try printSkippedLine(stdout_writer, verdict);
+                try stdout_writer.flush();
+                tool_output_lines += 2;
+                try messages.append(arena, .{ .tool = .{ .tool_call_id = tc.id, .content = result } });
+                if (chat_log) |log| {
+                    log.print("[TOOL_CALL]\n{s}\n{s}\n\n", .{ tc.function.name, tc.function.arguments }) catch {};
+                    log.print("[TOOL_RESULT]\n{s}\n\n", .{result}) catch {};
+                }
+                if (verdict == .stop) stop_after_batch = true;
+                if (verdict == .nudge) nudged_this_batch = true;
+                continue;
+            }
+
             const run = try runTool(arena, io, stdout_writer, tc, mode, content_cursor_offset + tool_output_lines, terminal.terminalHeight());
             const result = run.result;
+            if (guard) |g| g.recordProgress(guard_allocator, tc.function.name, tc.function.arguments, result);
             tool_output_lines += tool_display.toolCallRows(tc.function.name, result) + run.diff_rows;
             try messages.append(arena, .{ .tool = .{ .tool_call_id = tc.id, .content = result } });
             if (chat_log) |log| {
@@ -192,6 +238,14 @@ pub fn runTurnWithMode(
 
         const cursor_offset = content_cursor_offset + tool_output_lines;
         if (indicator_opt) |i| try i.finish(io, stdout_writer, cursor_offset, false, has_streamed_content_after, .done, provider_ttft);
+        if (stop_after_batch) {
+            return .{
+                .turn_complete = true,
+                .usage = turn_usage,
+                .usage_estimated = turn_usage_estimated,
+                .loop_stopped = true,
+            };
+        }
         return .{ .turn_complete = false, .usage = turn_usage, .usage_estimated = turn_usage_estimated };
     }
 
@@ -233,6 +287,17 @@ fn printToolCall(
 ) !void {
     const columns = terminal.terminalWidth() orelse std.math.maxInt(usize);
     try tool_display.writeToolCallLine(arena, stdout_writer, tool_call, columns);
+}
+
+/// Says a call was refused instead of run, so the transcript does not look like
+/// the call silently disappeared.
+fn printSkippedLine(stdout_writer: *std.Io.Writer, verdict: loop_guard.Verdict) !void {
+    const text = switch (verdict) {
+        .nudge => "not run: repeated call",
+        .stop => "not run: turn stopped",
+        .proceed => unreachable,
+    };
+    try stdout_writer.print("\n{s}↳ {s}{s}", .{ ansi.dim, text, ansi.reset });
 }
 
 const ToolRun = struct { result: []const u8, diff_rows: usize };
@@ -670,6 +735,90 @@ test "runTurn executes tool calls and appends tool results" {
     switch (messages.items[2]) {
         .tool => |t| try std.testing.expect(std.mem.indexOf(u8, t.content, "read_file failed") != null),
         else => return error.ExpectedToolResult,
+    }
+}
+
+test "the repeat guard nudges a repeated call without ending the turn" {
+    const mock = @import("../providers/mock.zig");
+    var prov = provider.Provider{ .mock = mock.MockClient.init(std.testing.allocator, std.testing.io) };
+    defer prov.deinit();
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer output.deinit();
+
+    var session_stats = stats.SessionStats.init(std.testing.allocator, std.testing.io);
+    defer session_stats.deinit();
+
+    var random_source: std.Random.IoSource = .{ .io = std.testing.io };
+    const random = random_source.interface();
+
+    var guard: loop_guard.Guard = .{};
+    defer guard.deinit(arena);
+
+    var messages = std.ArrayList(openai.Message).empty;
+    defer messages.deinit(arena);
+    try messages.append(arena, .{ .user = "read the file" });
+
+    const result = try runTurnWithMode(&prov, arena, std.testing.io, &output.writer, &session_stats, false, random, "mock-model", null, &messages, &.{}, null, null, &guard, arena, .build);
+
+    try std.testing.expect(!result.turn_complete);
+    try std.testing.expect(!result.loop_stopped);
+    try std.testing.expectEqual(@as(usize, 12), messages.items.len);
+
+    // The mock asks for the same read ten times in one message. The first two
+    // run; the rest are refused with a nudge. None of them stops the turn,
+    // because the model has not seen the nudge yet.
+    const results = messages.items[2..];
+    try std.testing.expect(std.mem.indexOf(u8, results[0].tool.content, "Not run") == null);
+    try std.testing.expect(std.mem.indexOf(u8, results[1].tool.content, "Not run") == null);
+    for (results[2..]) |m| {
+        try std.testing.expect(std.mem.indexOf(u8, m.tool.content, "Not run") != null);
+        try std.testing.expect(std.mem.indexOf(u8, m.tool.content, "turn stopped") == null);
+    }
+}
+
+test "the repeat guard stops a turn that repeats itself after a nudge" {
+    const mock = @import("../providers/mock.zig");
+    var prov = provider.Provider{ .mock = mock.MockClient.init(std.testing.allocator, std.testing.io) };
+    defer prov.deinit();
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer output.deinit();
+
+    var session_stats = stats.SessionStats.init(std.testing.allocator, std.testing.io);
+    defer session_stats.deinit();
+
+    var random_source: std.Random.IoSource = .{ .io = std.testing.io };
+    const random = random_source.interface();
+
+    // A turn whose previous request already nudged this model.
+    var guard: loop_guard.Guard = .{};
+    defer guard.deinit(arena);
+    guard.nudged = true;
+
+    var messages = std.ArrayList(openai.Message).empty;
+    defer messages.deinit(arena);
+    try messages.append(arena, .{ .user = "read the file" });
+
+    const result = try runTurnWithMode(&prov, arena, std.testing.io, &output.writer, &session_stats, false, random, "mock-model", null, &messages, &.{}, null, null, &guard, arena, .build);
+
+    try std.testing.expect(result.turn_complete);
+    try std.testing.expect(result.loop_stopped);
+    try std.testing.expectEqual(@as(usize, 12), messages.items.len);
+
+    const results = messages.items[2..];
+    try std.testing.expect(std.mem.indexOf(u8, results[0].tool.content, "Not run") == null);
+    try std.testing.expect(std.mem.indexOf(u8, results[1].tool.content, "Not run") == null);
+    for (results[2..]) |m| {
+        try std.testing.expect(std.mem.indexOf(u8, m.tool.content, "turn stopped") != null);
     }
 }
 

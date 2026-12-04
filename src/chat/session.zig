@@ -26,6 +26,7 @@ const instructions = @import("../agents/instructions.zig");
 const sigint = @import("../core/sigint.zig");
 const skills = @import("../skills/skills.zig");
 const compact = @import("compact.zig");
+const loop_guard = @import("loop_guard.zig");
 const help = @import("../tui/help.zig");
 const cancel = @import("../core/cancel.zig");
 const TypeAhead = @import("../core/type_ahead.zig").TypeAhead;
@@ -653,7 +654,7 @@ fn compactIfNearLimit(ctx: *ChatLoopContext, tally: *TurnTally) !?CompactOutcome
 
 /// Delivers lines the user typed while the model worked, recording each in
 /// the chat log and prompt history. Returns the lines delivered.
-fn deliverTypedLines(ctx: *ChatLoopContext) ![]const []const u8 {
+fn deliverTypedLines(ctx: *ChatLoopContext, guard: *loop_guard.Guard) ![]const []const u8 {
     const delivered = try injectTyped(
         ctx.messages_arena.allocator(),
         ctx.messages,
@@ -665,12 +666,15 @@ fn deliverTypedLines(ctx: *ChatLoopContext) ![]const []const u8 {
         try ctx.history.add(line);
         try ctx.history.save(ctx.io);
     }
+    // A line typed during the turn is a new instruction, not a loop: the
+    // model deserves a clean slate for it.
+    if (delivered.len > 0) guard.resetForNewInput();
     return delivered;
 }
 
 /// Sends the conversation to the model once, with the thinking indicator
 /// shown until the reply or the tool calls it asked for are done.
-fn requestModel(ctx: *ChatLoopContext) !chat.TurnResult {
+fn requestModel(ctx: *ChatLoopContext, guard: *loop_guard.Guard, guard_allocator: std.mem.Allocator) !chat.TurnResult {
     var thinking_indicator = indicator.ThinkingIndicator.init(ctx.io);
     try thinking_indicator.show(ctx.stdout_writer);
     return chat.runTurnWithMode(
@@ -687,6 +691,8 @@ fn requestModel(ctx: *ChatLoopContext) !chat.TurnResult {
         ctx.activeToolDefinitions(),
         &thinking_indicator,
         if (ctx.chat_log) |log| log.writer else null,
+        guard,
+        guard_allocator,
         ctx.mode.*,
     ) catch |err| {
         try thinking_indicator.finish(ctx.io, ctx.stdout_writer, 0, false, false, .error_, null);
@@ -723,6 +729,16 @@ fn runTurn(ctx: *ChatLoopContext) !TurnReport {
     var tally: TurnTally = .{};
     var compaction_failed = false;
 
+    // One turn's repeat counts. A call made again with the same arguments and
+    // no change in between is a loop, so it is counted here and forgotten when
+    // the turn ends. The counts must outlive `messages_arena`, which compaction
+    // reclaims in the middle of a turn.
+    var guard_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer guard_arena.deinit();
+    const guard_allocator = guard_arena.allocator();
+    var guard: loop_guard.Guard = .{};
+    defer guard.deinit(guard_allocator);
+
     // A one-shot run has no next prompt to type towards.
     if (!ctx.parsed.oneshot) {
         try ctx.stdout_writer.flush();
@@ -757,7 +773,7 @@ fn runTurn(ctx: *ChatLoopContext) !TurnReport {
         const at_request_limit = model_requests == max_model_requests_per_turn;
 
         const request_message_count = ctx.messages.items.len;
-        const result = try requestModel(ctx);
+        const result = try requestModel(ctx, &guard, guard_allocator);
 
         if (result.was_cancelled) {
             turn_cancelled = true;
@@ -785,13 +801,17 @@ fn runTurn(ctx: *ChatLoopContext) !TurnReport {
         // At the request limit, typed lines wait for the next prompt rather
         // than joining a turn that cannot answer them.
         var delivered: []const []const u8 = &.{};
-        if (!at_request_limit and injectsTyped(
+        if (!at_request_limit and !result.loop_stopped and injectsTyped(
             ctx.parsed.oneshot,
             cancel.isCancelled(),
         )) {
-            delivered = try deliverTypedLines(ctx);
+            delivered = try deliverTypedLines(ctx, &guard);
         }
         turn_complete = loopFinished(result.turn_complete, delivered.len, model_requests);
+        if (result.loop_stopped) {
+            turn_incomplete = true;
+            try printNotice(ctx.stdout_writer, "{s}", .{loop_guard.stop_notice});
+        }
         if (at_request_limit and !result.turn_complete) {
             turn_incomplete = true;
             try printNotice(
