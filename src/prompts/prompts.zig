@@ -24,7 +24,8 @@ pub const planning =
     \\Asking multiple questions at once is bewildering.
     \\If a fact can be found by exploring the environment (filesystem, tools, etc.), look it up rather than asking the user.
     \\The decisions, though, are the users' — put each one to the user and wait for their answer.
-    \\When done interviewing the user, produce a structured and comprehensive PRD in both markdown and HTML formats.
+    \\When done interviewing the user, produce a structured and comprehensive PRD in either markdown and HTML formats, or both.
+    \\Ask the user which format they prefer, and if they want both.
     \\If possible, include diagrams and flowcharts in the PRD to illustrate complex concepts and workflows.
     \\Use mermaid charts for diagrams and flowcharts, and ensure they are rendered correctly in both markdown and HTML formats.
     \\The HTML should support system aware dark and light mode via a prefers-color-scheme media query or equivalent automatic system-theme mechanism,
