@@ -589,6 +589,46 @@ test "first escape prints the press-esc-again hint" {
     reset();
 }
 
+test "the one-shot Esc hint settles the row under the screen lock" {
+    input_bar.test_globals_lock.lock();
+    defer input_bar.test_globals_lock.unlock();
+    reset();
+    defer reset();
+    var stderr_alloc: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer stderr_alloc.deinit();
+    global_io = std.testing.io;
+    global_stderr = &stderr_alloc.writer;
+
+    const FakeHook = struct {
+        var called: usize = 0;
+        var lock_held: bool = false;
+
+        fn hook() anyerror!void {
+            called += 1;
+            lock_held = !input_bar.screen_lock.state.tryLock();
+            if (!lock_held) input_bar.screen_lock.unlock();
+        }
+    };
+    FakeHook.called = 0;
+    FakeHook.lock_held = false;
+
+    const saved_bar = input_bar.global;
+    const saved_hook = input_bar.pre_write_hook;
+    defer {
+        input_bar.global = saved_bar;
+        input_bar.pre_write_hook = saved_hook;
+    }
+    input_bar.global = .{};
+    input_bar.pre_write_hook = FakeHook.hook;
+
+    var first_esc_ts: ?Io.Timestamp = null;
+    handleKeyByte(0x1b, &first_esc_ts);
+
+    try std.testing.expectEqual(@as(usize, 1), FakeHook.called);
+    try std.testing.expect(FakeHook.lock_held);
+    try std.testing.expect(std.mem.indexOf(u8, stderr_alloc.written(), "Press Esc again to cancel") != null);
+}
+
 test "eraseIsCtrlH reports whether the saved erase character is ^H" {
     if (is_windows) return std.testing.expect(!eraseIsCtrlH());
     const original = saved_termios;
