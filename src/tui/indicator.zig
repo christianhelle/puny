@@ -84,7 +84,7 @@ fn renderFrameFitting(writer: *std.Io.Writer, elapsed_ns: u64, available: ?usize
     const label_fits = if (available) |columns| row_cells < columns else true;
     const full_fits = if (available) |columns| row_cells + counter_cells < columns else true;
     if (!label_fits) {
-        try writeStaticLabel(writer);
+        try writeStaticLabelFitting(writer, available);
         return;
     }
     // The frame matters more than the count, so shed the counter before
@@ -98,6 +98,13 @@ fn renderFrameFitting(writer: *std.Io.Writer, elapsed_ns: u64, available: ?usize
 
 fn writeStaticLabel(writer: *std.Io.Writer) !void {
     try writer.print("{s}{s}{s}", .{ ansi.dim, label, ansi.reset });
+}
+
+/// The same row, cut to the columns the terminal reports so the fallback never
+/// wraps to the next row and drags the following frames down with it.
+fn writeStaticLabelFitting(writer: *std.Io.Writer, available: ?usize) !void {
+    const shown = if (available) |columns| text_width.prefixFitting(label, columns) else label;
+    try writer.print("{s}{s}{s}", .{ ansi.dim, shown, ansi.reset });
 }
 
 /// The line the animation settles to once real output follows it: the same
