@@ -3,6 +3,7 @@
 ## [Unreleased Changes]
 
 ### Features
+- Ask user which format they want the PRD in (markdown, html, both) ([#259](https://github.com/christianhelle/puny/pull/259)) ([@christianhelle](https://github.com/christianhelle/))
 - Show elapsed time in thinking indicator ([#258](https://github.com/christianhelle/puny/pull/258)) ([@christianhelle](https://github.com/christianhelle/))
 - Add a repeat guard for looping tool calls ([#257](https://github.com/christianhelle/puny/pull/257)) ([@christianhelle](https://github.com/christianhelle/))
 
