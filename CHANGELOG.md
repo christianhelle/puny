@@ -3,6 +3,7 @@
 ## [Unreleased Changes]
 
 ### Features
+- Show elapsed time in thinking indicator ([#258](https://github.com/christianhelle/puny/pull/258)) ([@christianhelle](https://github.com/christianhelle/))
 - Add a repeat guard for looping tool calls ([#257](https://github.com/christianhelle/puny/pull/257)) ([@christianhelle](https://github.com/christianhelle/))
 
 
