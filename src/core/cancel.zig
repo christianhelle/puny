@@ -413,8 +413,13 @@ fn handleFirstEscape(first_esc_ts: *?Io.Timestamp) void {
         }
     }
     first_esc_ts.* = now;
+    input_bar.screen_lock.lock();
+    defer input_bar.screen_lock.unlock();
     // With a bar up, `syncBar` shows the hint there.
-    if (barActive()) return;
+    if (input_bar.global.active) return;
+    // Settle the animated row and write the hint as one critical section, so
+    // no frame can land between them and drag the hint onto a stale row.
+    if (input_bar.pre_write_hook) |hook| hook() catch {};
     global_stderr.print("\x1b[2m\n\n(Press Esc again to cancel)\n\x1b[0m\n", .{}) catch {};
     global_stderr.flush() catch {};
 }
