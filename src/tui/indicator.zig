@@ -136,6 +136,10 @@ pub const ThinkingIndicator = struct {
     /// Set once the row is rewritten as static text. The animator may not draw
     /// after that, because the cursor is no longer on the indicator's row.
     settled: bool = false,
+    /// Set once a settlement rewrite has run under `screen_lock`, even if the
+    /// write failed. Later hooks and `stopAnimation` must not rewrite the
+    /// cursor's line, which may now hold streamed output.
+    settle_attempted: bool = false,
     /// Set once a frame has been drawn. Until then the row still reads exactly
     /// as `show` wrote it, so there is nothing to settle.
     painted: bool = false,
@@ -171,6 +175,7 @@ pub const ThinkingIndicator = struct {
         defer input_bar.screen_lock.unlock();
 
         self.settled = false;
+        self.settle_attempted = false;
         self.painted = false;
         self.settled_elapsed_ns = null;
         self.stop.store(false, .monotonic);
@@ -193,9 +198,10 @@ pub const ThinkingIndicator = struct {
             // for it inside a frame, and joining under it would deadlock.
             input_bar.screen_lock.lock();
             defer input_bar.screen_lock.unlock();
-            // Every exit path ends here, including a failed stream that never
-            // rewrote its row: leaving a live-looking frame behind is the
-            // hung-terminal symptom this feature exists to remove.
+            // Every exit path ends here. A failed stream still stops its
+            // animator below. If an earlier settlement attempt failed, the
+            // cursor's line may now hold streamed output, so it is not
+            // rewritten again.
             self.settleRow();
             if (active) |current| {
                 if (current == self) {
@@ -211,10 +217,13 @@ pub const ThinkingIndicator = struct {
     }
 
     /// Rewrites a painted row as plain, static text. Runs under
-    /// `input_bar.screen_lock`, so no frame can land after the rewrite.
+    /// `input_bar.screen_lock`, so no frame can land after the rewrite. A
+    /// failed write is still remembered: once this returns, later callers must
+    /// not rewrite a line the cursor may have left behind.
     fn settleRow(self: *@This()) void {
-        if (!self.painted or self.settled) return;
+        if (!self.painted or self.settled or self.settle_attempted) return;
         const out = input_bar.global.out orelse return;
+        self.settle_attempted = true;
         const now = std.Io.Clock.Timestamp.now(self.io, .awake);
         const elapsed_ns = self.start_time.raw.durationTo(now.raw).nanoseconds;
         renderSettled(out) catch return;
@@ -330,7 +339,7 @@ fn paintFrame(self: *const ThinkingIndicator, out: *std.Io.Writer) bool {
 /// the animation ends here and the row goes back to plain, static text.
 fn settleIfPending() anyerror!void {
     const self = active orelse return;
-    if (self.settled) return;
+    if (self.settled or self.settle_attempted) return;
     // Ends the animation even when no frame was drawn: the row still has to
     // stop being the animator's target as soon as output lands below it.
     self.stop.store(true, .monotonic);
