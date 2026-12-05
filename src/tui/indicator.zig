@@ -781,7 +781,7 @@ test "paintFrame stops the animator when the flush fails" {
     try std.testing.expect(!paintFrame(&indicator, &failing));
 }
 
-test "the settle hook keeps retrying when the rewrite fails" {
+test "a failed settlement is not retried on later writes" {
     input_bar.test_globals_lock.lock();
     defer input_bar.test_globals_lock.unlock();
     var buffer: [256]u8 = undefined;
@@ -806,7 +806,21 @@ test "the settle hook keeps retrying when the rewrite fails" {
     settleIfPending() catch {};
 
     try std.testing.expect(!indicator.settled);
+    try std.testing.expect(indicator.settle_attempted);
     try std.testing.expect(indicator.stop.load(.monotonic));
+
+    // Output may have moved the cursor past the indicator row. A later hook,
+    // and stopAnimation at finish, must leave that line alone.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var later = std.Io.Writer.Allocating.init(arena_state.allocator());
+    defer later.deinit();
+    input_bar.global.out = &later.writer;
+
+    settleIfPending() catch {};
+    indicator.stopAnimation();
+
+    try std.testing.expectEqualStrings("", later.written());
 }
 
 test "show installs and then removes the animator" {
