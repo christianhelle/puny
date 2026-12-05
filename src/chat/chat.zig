@@ -1164,6 +1164,65 @@ test "agent loop output never leaves consecutive blank lines" {
     try std.testing.expect(std.mem.endsWith(u8, text, ")\n\n> "));
 }
 
+test "a response taller than the terminal keeps its summary on screen" {
+    const token_stats = @import("../tui/token_stats.zig");
+    const input_bar = @import("../tui/input_bar.zig");
+    const FakeScreen = @import("../tui/fake_screen.zig").FakeScreen;
+
+    input_bar.test_globals_lock.lock();
+    defer input_bar.test_globals_lock.unlock();
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var output = std.Io.Writer.Allocating.init(arena);
+    defer output.deinit();
+
+    const previous_out = input_bar.global.out;
+    const was_active = input_bar.global.active;
+    const was_wanted = input_bar.global.wanted;
+    const was_rows = input_bar.global.rows;
+    const was_cols = input_bar.global.cols;
+    defer {
+        input_bar.global.out = previous_out;
+        input_bar.global.active = was_active;
+        input_bar.global.wanted = was_wanted;
+        input_bar.global.rows = was_rows;
+        input_bar.global.cols = was_cols;
+    }
+    input_bar.global.out = &output.writer;
+    try input_bar.global.enter(24, 80);
+    defer input_bar.global.leave() catch {};
+
+    // One turn in the shape the loop writes it: the prompt row, the indicator,
+    // an answer taller than the window, then the summary the footer closes.
+    try output.writer.writeAll("\n> long story\r\n\nThinking...");
+    for (0..30) |i| try output.writer.print("\r\nanswer {d}", .{i});
+    var thinking = indicator.ThinkingIndicator.init(std.testing.io);
+    try thinking.finish(std.testing.io, &output.writer, 31, true, true, .done, 0.5);
+    try token_stats.printTokenFooter(&output.writer, .{
+        .turn_in = 1,
+        .turn_out = 2,
+        .session_total = 3,
+        .width = 80,
+    });
+
+    // The bar leaving owns the bottom of the screen; the summary must already
+    // be clear of it.
+    try input_bar.global.leave();
+    try output.writer.writeAll("\r\n> ");
+
+    var screen = FakeScreen{ .height = 24, .width = 80 };
+    defer screen.deinit(arena);
+    try screen.feed(arena, output.written());
+    const text = try screen.toText(arena);
+
+    errdefer std.debug.print("screen:\n{s}\n", .{text});
+    try std.testing.expect(std.mem.indexOf(u8, text, "Thought for") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "tokens:") != null);
+}
+
 test "runTurn estimates unreported input with the tool definitions" {
     const mock = @import("../providers/mock.zig");
     var prov = provider.Provider{ .mock = mock.MockClient.init(std.testing.allocator, std.testing.io) };
