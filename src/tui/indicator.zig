@@ -622,6 +622,13 @@ test "renderFrame falls back to the static row when the frame would not fit" {
     try expectFrameAtWidth("\x1b[G\x1b[K\x1b[2mThinking...\x1b[0m", std.time.ns_per_s, 13);
 }
 
+test "renderFrame truncates the static fallback to the terminal width" {
+    // A terminal narrower than the label must not wrap the row, or each frame
+    // would start one row lower than the last.
+    try expectFrameAtWidth("\x1b[G\x1b[K\x1b[2mThinking..\x1b[0m", 0, 10);
+    try expectFrameAtWidth("\x1b[G\x1b[K\x1b[2mThink\x1b[0m", std.time.ns_per_s, 5);
+}
+
 test "renderFrame re-checks the width so a resize is followed" {
     // A narrow frame drops the counter, and the next frame on a wider terminal
     // shows it again without restarting the indicator.
