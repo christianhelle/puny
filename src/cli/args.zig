@@ -27,6 +27,8 @@ pub const Options = struct {
     /// Null means decide from whether stdout is a terminal.
     diff: ?bool = null,
     no_skills: bool = false,
+    /// Hides the animated spinner shown while a request waits for the model.
+    no_spinner: bool = false,
     prune: bool = false,
     upgrade: bool = false,
     force_upgrade: bool = false,
@@ -141,6 +143,8 @@ pub fn parseArgs(io: std.Io, environ_map: *const std.process.Environ.Map, args: 
                 fatal(io, "Unknown reasoning effort '{s}'. Valid levels: default, none, low, medium, high, xhigh, max.\n\n", .{args[i]});
         } else if (std.mem.eql(u8, arg, "--no-skills")) {
             opts.no_skills = true;
+        } else if (std.mem.eql(u8, arg, "--no-spinner")) {
+            opts.no_spinner = true;
         } else if (std.mem.eql(u8, arg, "--session")) {
             i += 1;
             if (i >= args.len) fatal(io, "Missing value for {s}\n\n", .{arg});
@@ -229,6 +233,12 @@ pub fn parseArgs(io: std.Io, environ_map: *const std.process.Environ.Map, args: 
         }
     }
 
+    if (!opts.no_spinner) {
+        if (environ_map.get("PUNY_NO_SPINNER")) |value| {
+            opts.no_spinner = std.mem.eql(u8, value, "1") or std.mem.eql(u8, value, "true");
+        }
+    }
+
     return opts;
 }
 
@@ -271,6 +281,7 @@ pub fn writeHelp(writer: *std.Io.Writer) !void {
         \\      --prune                  Delete old sessions (use --session to keep one)
         \\      --chat-log               Log conversation to puny_chat.log
         \\      --no-skills              Disable skill loading entirely
+        \\      --no-spinner             Hide the spinner shown while the model thinks (default: shown in a terminal)
         \\      --debug                  Log HTTP requests and responses to puny_http.log
         \\  -U, --upgrade                Upgrade to the latest release
         \\      --force                  Force upgrade even if same version (use with --upgrade)
@@ -624,6 +635,32 @@ test "parseArgs flag overrides PUNY_NO_SKILLS env" {
     try std.testing.expect(!opts.no_skills);
 }
 
+test "parseArgs sets no_spinner from flag" {
+    const argv = [_][:0]const u8{ "puny", "--no-spinner" };
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    const opts = parseArgs(std.testing.io, &env, &argv);
+    try std.testing.expect(opts.no_spinner);
+}
+
+test "parseArgs falls back to PUNY_NO_SPINNER env" {
+    const argv = [_][:0]const u8{"puny"};
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("PUNY_NO_SPINNER", "true");
+    const opts = parseArgs(std.testing.io, &env, &argv);
+    try std.testing.expect(opts.no_spinner);
+}
+
+test "parseArgs leaves the spinner on by default" {
+    const argv = [_][:0]const u8{"puny"};
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("PUNY_NO_SPINNER", "false");
+    const opts = parseArgs(std.testing.io, &env, &argv);
+    try std.testing.expect(!opts.no_spinner);
+}
+
 test "writeErr prints the formatted message" {
     // writeErr writes to real stdout which is not drainable in test context.
     return error.SkipZigTest;
@@ -906,4 +943,13 @@ test "help text lists the diff flags" {
     defer out.deinit();
     try writeHelp(&out.writer);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "--diff, --no-diff") != null);
+}
+
+test "help text lists the spinner flag and its default" {
+    var out = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer out.deinit();
+    try writeHelp(&out.writer);
+    const text = out.written();
+    try std.testing.expect(std.mem.indexOf(u8, text, "--no-spinner") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "(default: shown in a terminal)") != null);
 }

@@ -37,6 +37,7 @@ const compact = @import("chat/compact.zig");
 const pricing = @import("chat/pricing.zig");
 const display = @import("chat/display.zig");
 const diff_view = @import("chat/diff_view.zig");
+const indicator = @import("tui/indicator.zig");
 const sigint = @import("core/sigint.zig");
 const instructions = @import("agents/instructions.zig");
 const skills = @import("skills/skills.zig");
@@ -80,6 +81,9 @@ fn run(init: std.process.Init) !u8 {
         parsed.debug = true;
     }
     diff_view.enabled = diff_view.resolveEnabled(parsed.diff, std.Io.File.stdout().isTty(init.io) catch false);
+    // The spinner rewrites its own row, which only works on a terminal: piped
+    // output has nowhere to move the cursor back to.
+    indicator.animate = indicator.resolveAnimate(parsed.no_spinner, std.Io.File.stdout().isTty(init.io) catch false);
 
     if (parsed.upgrade) {
         try upgrade.runUpgrade(arena, init.io, init.environ_map, parsed.force_upgrade);
