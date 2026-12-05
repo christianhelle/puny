@@ -273,7 +273,7 @@ pub const ThinkingIndicator = struct {
             // below moves up into its place instead of leaving an empty line.
             // A zero offset has no row to rewind to, and CSI 0 A would move up
             // one row anyway.
-            if (cursor_offset > 0) {
+            if (rowOnScreen(cursor_offset)) {
                 try writer.print(terminal.cursor_up, .{cursor_offset});
                 try writer.writeAll(terminal.move_to_line_start);
                 try writer.writeAll(terminal.delete_line);
@@ -281,6 +281,15 @@ pub const ThinkingIndicator = struct {
                     try writer.print(terminal.cursor_down, .{cursor_offset - 1});
                 }
                 try writer.writeAll(terminal.move_to_line_start);
+            } else if (cursor_offset > 0) {
+                // A response taller than the terminal scrolled the row away,
+                // so there is nothing to delete and no rewinding to it. Start
+                // the message on the last row output owns, inside the bar's
+                // scroll region, so it scrolls there rather than landing in
+                // the rows the bar erases when it leaves.
+                if (input_bar.global.lastOutputRow()) |row| {
+                    try writer.print(terminal.cursor_to_row, .{row});
+                }
             }
             if (output_ends_with_newline) {
                 try writer.print("\n{s}{s}{s}\n", .{ ansi.dim, message, ansi.reset });
@@ -296,6 +305,16 @@ pub const ThinkingIndicator = struct {
         try writer.flush();
     }
 };
+
+/// Whether the row the indicator wrote is still on screen. A response taller
+/// than the terminal scrolls it into scrollback, where no rewind reaches it:
+/// the terminal stops at the top of the screen, and the delete would take a
+/// line of the answer instead of the indicator's row.
+fn rowOnScreen(cursor_offset: usize) bool {
+    if (cursor_offset == 0) return false;
+    const limit = input_bar.global.lastOutputRow() orelse terminal.terminalHeight() orelse return true;
+    return cursor_offset < limit;
+}
 
 /// Animates the row until the request stops or output lands below it. Runs on
 /// its own thread because the request itself blocks waiting on the provider.
@@ -525,6 +544,88 @@ test "finish with streamed content but no row offset does not rewind" {
     try indicator.finish(std.testing.io, &output.writer, 0, true, true, .done, 0.5);
     try std.testing.expectEqualStrings(
         "\n\x1b[2mThought for 0.50s (2026-10-23 10:15:00)\x1b[0m\n",
+        output.written(),
+    );
+}
+
+/// Puts the shared bar up at a known size for the tests that check where the
+/// message lands, and puts back whatever they found.
+const BarState = struct {
+    active: bool,
+    rows: usize,
+
+    fn install(rows: usize) BarState {
+        const saved = BarState{ .active = input_bar.global.active, .rows = input_bar.global.rows };
+        input_bar.global.active = true;
+        input_bar.global.rows = rows;
+        return saved;
+    }
+
+    fn restore(self: BarState) void {
+        input_bar.global.active = self.active;
+        input_bar.global.rows = self.rows;
+    }
+};
+
+test "finish rewinds while the indicator row is still on screen" {
+    input_bar.test_globals_lock.lock();
+    defer input_bar.test_globals_lock.unlock();
+    const bar = BarState.install(24);
+    defer bar.restore();
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var output = std.Io.Writer.Allocating.init(arena);
+    defer output.deinit();
+
+    // 21 rows above the last output row (22) is still reachable.
+    var indicator = testIndicator();
+    try indicator.finish(std.testing.io, &output.writer, 21, true, true, .done, 0.5);
+    try std.testing.expectEqualStrings(
+        "\x1b[21A\x1b[G\x1b[M\x1b[20B\x1b[G\n\x1b[2mThought for 0.50s (2026-10-23 10:15:00)\x1b[0m\n",
+        output.written(),
+    );
+}
+
+test "finish prints from the last output row when the response outgrew the screen" {
+    input_bar.test_globals_lock.lock();
+    defer input_bar.test_globals_lock.unlock();
+    const bar = BarState.install(24);
+    defer bar.restore();
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var output = std.Io.Writer.Allocating.init(arena);
+    defer output.deinit();
+
+    // 23 rows of answer have scrolled the indicator's row out of reach: the
+    // message belongs on the bar's last output row, with no rewind at all.
+    var indicator = testIndicator();
+    try indicator.finish(std.testing.io, &output.writer, 23, true, true, .done, 0.5);
+    try std.testing.expectEqualStrings(
+        "\x1b[22;1H\n\x1b[2mThought for 0.50s (2026-10-23 10:15:00)\x1b[0m\n",
+        output.written(),
+    );
+}
+
+test "finish leaves a reasoning-only turn on its row even with the bar up" {
+    input_bar.test_globals_lock.lock();
+    defer input_bar.test_globals_lock.unlock();
+    const bar = BarState.install(24);
+    defer bar.restore();
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var output = std.Io.Writer.Allocating.init(arena);
+    defer output.deinit();
+
+    var indicator = testIndicator();
+    try indicator.finish(std.testing.io, &output.writer, 0, false, true, .done, 0.5);
+    try std.testing.expectEqualStrings(
+        "\n\n\x1b[2mThought for 0.50s (2026-10-23 10:15:00)\x1b[0m\n",
         output.written(),
     );
 }

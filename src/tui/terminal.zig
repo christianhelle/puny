@@ -77,6 +77,11 @@ pub const cursor_left = "\x1b[{d}D";
 /// Use with `print(cursor_to_column, .{n})`.
 pub const cursor_to_column = "\x1b[{d}G";
 
+/// Move the cursor to the one-based row `n`, column 1 (CSI H). Unlike the
+/// relative moves, a terminal cannot stop this one at a scroll margin.
+/// Use with `print(cursor_to_row, .{n})`.
+pub const cursor_to_row = "\x1b[{d};1H";
+
 /// Clear from the cursor to the end of the current line (CSI K).
 pub const clear_to_end_of_line = "\x1b[K";
 
