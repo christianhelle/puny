@@ -46,6 +46,14 @@ pub const InputBar = struct {
         return rows >= min_rows and cols >= min_cols;
     }
 
+    /// The one-based row of the last line streamed output may use while the bar
+    /// owns the bottom of the screen. Null while no bar is up, when output has
+    /// the whole terminal and nothing erases the rows below it.
+    pub fn lastOutputRow(self: *const InputBar) ?usize {
+        if (!self.active) return null;
+        return self.rows -| reserved_rows;
+    }
+
     /// Enters the bar if the terminal is big enough to spare the rows.
     pub fn enter(self: *InputBar, rows: usize, cols: usize) !void {
         const out = self.out orelse return;
@@ -285,6 +293,21 @@ test "entering reserves the bottom row and an empty one above it, keeping the cu
     // Index then reverse index, twice, makes room if the cursor is on a row
     // that is about to be reserved.
     try std.testing.expect(std.mem.startsWith(u8, out.written(), "\x1bD\x1bD\x1bM\x1bM\x1b7\x1b[1;22r\x1b8"));
+}
+
+test "the last output row sits above the rows the bar reserves" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var bar: InputBar = .{ .out = &out.writer };
+
+    // Without a bar nothing owns the bottom, so output may use all of it.
+    try std.testing.expectEqual(@as(?usize, null), bar.lastOutputRow());
+
+    try bar.enter(24, 80);
+    try std.testing.expectEqual(@as(?usize, 22), bar.lastOutputRow());
+
+    try bar.leave();
+    try std.testing.expectEqual(@as(?usize, null), bar.lastOutputRow());
 }
 
 test "a terminal too small to spare two rows gets no bar" {
