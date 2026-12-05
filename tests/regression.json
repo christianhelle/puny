@@ -122,7 +122,7 @@
   {
     "name": "Invalid provider lists the Ollama providers",
     "args": ["--provider", "not_a_provider"],
-    "expect": ["Expected one of: lmstudio, opencode_zen, opencode_go, copilot, unsloth, ollama, ollama_cloud.", "copilot, unsloth, ollama, or ollama_cloud"],
+    "expect": ["Expected one of: lmstudio, opencode_zen, opencode_go, copilot, unsloth, ollama, ollama_cloud, llama.", "copilot, unsloth, ollama, ollama_cloud, or llama"],
     "not_expect": [],
     "exit_code": 1
   },

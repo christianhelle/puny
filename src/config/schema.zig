@@ -5,6 +5,7 @@ const opencode_zen = @import("../providers/opencode_zen.zig");
 const opencode_go = @import("../providers/opencode_go.zig");
 const copilot = @import("../providers/copilot.zig");
 const ollama_cloud = @import("../providers/ollama_cloud.zig");
+const llama = @import("../providers/llama.zig");
 
 pub fn isValidUtf8(s: []const u8) bool {
     var i: usize = 0;
@@ -187,6 +188,7 @@ pub fn providerSlot(kind: provider.ModelProvider) usize {
         .unsloth => 4,
         .ollama => 5,
         .ollama_cloud => 6,
+        .llama => 7,
         .mock => unreachable,
     };
 }
@@ -208,6 +210,7 @@ pub const Config = struct {
         .{ .name = .unsloth, .url = default_unsloth_url, .apiKey = null, .model = "" },
         .{ .name = .ollama, .url = default_ollama_url, .apiKey = null, .model = "" },
         .{ .name = .ollama_cloud, .url = ollama_cloud.default_base_url, .apiKey = null, .model = "" },
+        .{ .name = .llama, .url = llama.default_models_dir, .apiKey = null, .model = "" },
     },
 
     pub fn default() Config {

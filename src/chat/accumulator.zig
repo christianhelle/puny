@@ -267,6 +267,13 @@ pub const OpenAiAccumulator = struct {
                         .name = try self.allocator.dupe(u8, tc.name),
                         .args = .empty,
                     };
+                } else if (tc.name.len > gop.value_ptr.name.len and std.mem.startsWith(u8, tc.name, gop.value_ptr.name)) {
+                    // llama.cpp resends the start as the name grows while it is
+                    // parsed; take the longer name, keep the first id and args.
+                    // A different name for the same index is still ignored.
+                    const name = try self.allocator.dupe(u8, tc.name);
+                    self.allocator.free(gop.value_ptr.name);
+                    gop.value_ptr.name = name;
                 }
             },
             .tool_call_delta => |tc| {
@@ -486,6 +493,26 @@ test "OpenAiAccumulator estimates output chars including streamed reasoning" {
 
     // 15 reasoning chars + 5 content chars.
     try std.testing.expectEqual(@as(usize, 20), acc.estimatedOutputChars());
+}
+
+test "OpenAiAccumulator takes the longer name a repeated tool call start carries" {
+    cancel.reset();
+    var session_stats = stats.SessionStats.init(std.testing.allocator, std.testing.io);
+    defer session_stats.deinit();
+    try session_stats.beginTurn("model-a", 0);
+    var acc = OpenAiAccumulator.init(std.testing.allocator, std.testing.io, null, &session_stats);
+    defer acc.deinit();
+
+    try acc.onEvent(.{ .tool_call_start = .{ .index = 0, .id = "call_0", .name = "read" } });
+    try acc.onEvent(.{ .tool_call_start = .{ .index = 0, .id = "call_0", .name = "read_file" } });
+    try acc.onEvent(.{ .tool_call_delta = .{ .index = 0, .arguments = "{}" } });
+    try acc.onEvent(.{ .tool_call_start = .{ .index = 0, .id = "", .name = "" } });
+    try acc.onEvent(.{ .finish = "tool_calls" });
+
+    try std.testing.expectEqual(@as(usize, 1), acc.tool_calls.items.len);
+    try std.testing.expectEqualStrings("call_0", acc.tool_calls.items[0].id);
+    try std.testing.expectEqualStrings("read_file", acc.tool_calls.items[0].function.name);
+    try std.testing.expectEqualStrings("{}", acc.tool_calls.items[0].function.arguments);
 }
 
 test "OpenAiAccumulator assembles tool call" {
