@@ -233,18 +233,18 @@ pub const LineEditor = struct {
 
     /// True when `pos` is covered by a paste block, which stands in for a
     /// multi-character run and is always edited as one unit.
-    fn inPasteBlock(self: *const LineEditor, pos: usize) bool {
-        for (self.paste_blocks.items) |block| {
-            if (pos >= block.start and pos < block.end) return true;
+    fn pasteBlockAt(self: *const LineEditor, pos: usize) ?usize {
+        for (self.paste_blocks.items, 0..) |block, index| {
+            if (pos >= block.start and pos < block.end) return index;
         }
-        return false;
+        return null;
     }
 
     /// True when the adjacent bytes `first` and `first + 1` belong to the same
     /// deletion unit. A CRLF pair that straddles a paste-block boundary is not
     /// one unit, so deleting it never reaches outside the byte it targets.
     fn joinable(self: *const LineEditor, first: usize) bool {
-        return self.inPasteBlock(first) == self.inPasteBlock(first + 1);
+        return self.pasteBlockAt(first) == self.pasteBlockAt(first + 1);
     }
 
     /// Bytes to remove from the end of `text` so that a complete UTF-8 code
@@ -1454,6 +1454,24 @@ test "backspace still removes an unblocked CRLF as one unit" {
     try editor.backspace();
 
     try std.testing.expectEqualStrings("a", line_alloc.written());
+}
+
+test "backspace keeps adjacent paste blocks separate across CRLF" {
+    var line_alloc = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer line_alloc.deinit();
+    var out = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer out.deinit();
+    var editor = LineEditor.init(&line_alloc, &out.writer, null, 80);
+    defer editor.deinit();
+
+    try editor.appendPaste("a\r");
+    try editor.appendPaste("\n");
+    try std.testing.expectEqual(@as(usize, 2), editor.paste_blocks.items.len);
+
+    try editor.backspace();
+
+    try std.testing.expectEqualStrings("a\r", line_alloc.written());
+    try std.testing.expectEqual(@as(usize, 1), editor.paste_blocks.items.len);
 }
 
 test "deleteForward keeps a newline whose carriage return ends a paste block" {
