@@ -197,6 +197,7 @@ fn readBracketedPaste(editor: *line_editor.LineEditor, source: anytype) !void {
             return;
         }
     }
+    return error.IncompleteBracketedPaste;
 }
 
 /// Reads the rest of a CSI sequence after `ESC [` and decodes it. Parameter
@@ -322,6 +323,24 @@ test "readLineFrom inserts bracketed paste as exact data without interpreting it
     try std.testing.expectEqualStrings(payload, result.submitted);
     try std.testing.expectEqual(@as(usize, 1), editor.paste_blocks.items.len);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), payload) == null);
+}
+
+test "readLineFrom reports EOF inside bracketed paste instead of dropping it" {
+    const allocator = std.testing.allocator;
+    var line_alloc = std.Io.Writer.Allocating.init(allocator);
+    defer line_alloc.deinit();
+    var out = std.Io.Writer.Allocating.init(allocator);
+    defer out.deinit();
+    var editor = line_editor.LineEditor.init(&line_alloc, &out.writer, null, 80);
+    defer editor.deinit();
+    editor.multiline_enabled = true;
+    var source: TestSource = .{ .events = &input("before\x1b[200~partial paste") };
+
+    try std.testing.expectError(
+        error.IncompleteBracketedPaste,
+        readLineFrom(allocator, std.testing.io, &editor, &source, false),
+    );
+    try std.testing.expectEqualStrings("before", line_alloc.written());
 }
 
 test "readLineFrom recognizes reported Shift+Enter while plain Enter submits" {
