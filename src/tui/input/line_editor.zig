@@ -506,7 +506,12 @@ pub const LineEditor = struct {
                 continue;
             }
             const byte = source[source_index];
-            if (byte == '\r' and source_index + 1 < source.len and source[source_index + 1] == '\n') {
+            // A CRLF pair is one rendered unit only when both bytes share a
+            // paste-block state; when the newline begins a paste block the
+            // carriage return stands alone and the block renders next.
+            if (byte == '\r' and source_index + 1 < source.len and source[source_index + 1] == '\n' and
+                self.joinable(source_index))
+            {
                 if (self.cursor == source_index + 1) cursor = display.written().len;
                 try display.writer.writeAll(if (self.width != null) "\r\n" else "↵");
                 source_index += 2;
