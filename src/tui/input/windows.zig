@@ -7,6 +7,7 @@ const mention = @import("./mention.zig");
 const slash_picker = @import("../slash_picker.zig");
 const sigint = @import("../../core/sigint.zig");
 const posix_input = @import("./posix.zig");
+const windows_vt = @import("./windows_vt.zig");
 
 const double_tap_window_ns: i96 = 500 * std.time.ns_per_ms;
 
@@ -168,10 +169,7 @@ const VtSource = struct {
     }
 
     pub fn readWithTimeout(self: *VtSource, timeout_ms: i32) !?u8 {
-        const status = windows.WaitForSingleObject(self.handle, @intCast(timeout_ms));
-        if (status == windows.WAIT_TIMEOUT) return null;
-        if (status != windows.WAIT_OBJECT_0) return error.ReadFailed;
-        return self.read();
+        return windows_vt.readWithTimeout(self.handle, timeout_ms);
     }
 
     pub fn suspendJob(_: *VtSource) void {}
@@ -193,8 +191,6 @@ const windows = if (builtin.os.tag == .windows) struct {
     pub const VK_RETURN: u16 = 0x0D;
     pub const VK_BACK: u16 = 0x08;
     pub const VK_ESCAPE: u16 = 0x1B;
-    pub const WAIT_OBJECT_0: DWORD = 0;
-    pub const WAIT_TIMEOUT: DWORD = 258;
     pub const ENABLE_VIRTUAL_TERMINAL_INPUT: DWORD = 0x0200;
     pub const CP_UTF8: u32 = 65001;
     pub const KEY_EVENT: u16 = 0x0001;
@@ -225,7 +221,6 @@ const windows = if (builtin.os.tag == .windows) struct {
     pub extern "kernel32" fn GetStdHandle(dwStdHandle: DWORD) callconv(.winapi) HANDLE;
     pub extern "kernel32" fn ReadConsoleInputW(hConsoleInput: HANDLE, lpBuffer: *INPUT_RECORD, nLength: DWORD, lpNumberOfEventsRead: *DWORD) callconv(.winapi) BOOL;
     pub extern "kernel32" fn ReadFile(hFile: HANDLE, lpBuffer: *anyopaque, nNumberOfBytesToRead: DWORD, lpNumberOfBytesRead: *DWORD, lpOverlapped: ?*anyopaque) callconv(.winapi) BOOL;
-    pub extern "kernel32" fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: DWORD) callconv(.winapi) DWORD;
     pub extern "kernel32" fn GetConsoleMode(hConsoleHandle: HANDLE, lpMode: *DWORD) callconv(.winapi) BOOL;
     pub extern "kernel32" fn SetConsoleMode(hConsoleHandle: HANDLE, dwMode: DWORD) callconv(.winapi) BOOL;
     pub extern "kernel32" fn GetConsoleCP() callconv(.winapi) u32;

@@ -11,6 +11,7 @@ const builtin = @import("builtin");
 const ansi = @import("ansi.zig");
 const completion = @import("completion.zig");
 const line_editor = @import("input/line_editor.zig");
+const windows_vt = @import("input/windows_vt.zig");
 const terminal = @import("terminal.zig");
 const text_width = @import("markdown/width.zig");
 
@@ -576,8 +577,7 @@ const WindowsVtSource = struct {
     }
 
     fn readWithTimeout(self: *@This()) ?u8 {
-        if (windows_api.WaitForSingleObject(self.handle, 30) != windows_api.WAIT_OBJECT_0) return null;
-        return self.read();
+        return windows_vt.readWithTimeout(self.handle, 30) catch null;
     }
 };
 
@@ -649,8 +649,6 @@ const windows_api = if (builtin.os.tag == .windows) struct {
     pub const DWORD = std.os.windows.DWORD;
     pub const HANDLE = std.os.windows.HANDLE;
     pub const ENABLE_VIRTUAL_TERMINAL_INPUT: DWORD = 0x0200;
-    pub const WAIT_OBJECT_0: DWORD = 0;
-
     pub const VK_RETURN: u16 = 0x0D;
     pub const VK_BACK: u16 = 0x08;
     pub const VK_TAB: u16 = 0x09;
@@ -700,7 +698,6 @@ const windows_api = if (builtin.os.tag == .windows) struct {
     pub extern "kernel32" fn GetStdHandle(dwStdHandle: DWORD) callconv(.winapi) HANDLE;
     pub extern "kernel32" fn GetConsoleMode(hConsoleHandle: HANDLE, lpMode: *DWORD) callconv(.winapi) BOOL;
     pub extern "kernel32" fn ReadFile(hFile: HANDLE, lpBuffer: *u8, nNumberOfBytesToRead: DWORD, lpNumberOfBytesRead: *DWORD, lpOverlapped: ?*anyopaque) callconv(.winapi) BOOL;
-    pub extern "kernel32" fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: DWORD) callconv(.winapi) DWORD;
     pub extern "kernel32" fn ReadConsoleInputW(hConsoleInput: HANDLE, lpBuffer: *INPUT_RECORD, nLength: DWORD, lpNumberOfEventsRead: *DWORD) callconv(.winapi) BOOL;
 } else void{};
 
