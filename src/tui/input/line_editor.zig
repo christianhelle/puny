@@ -191,7 +191,7 @@ pub const LineEditor = struct {
         const text = self.line_alloc.written();
         const start = expanded_start;
         const end = expanded_end;
-        const deleted_width = textWidth(text[start..end]);
+        const deleted_width = unknownWidth(text[start..end]);
         const at_end = self.cursor == end and end == text.len;
         const deletes_block = for (self.paste_blocks.items) |block| {
             if (start <= block.start and end >= block.end) break true;
@@ -575,6 +575,25 @@ fn textWidth(text: []const u8) usize {
         const cp = codePointAt(text, i);
         width += cp.width;
         i += cp.len;
+    }
+    return width;
+}
+
+fn unknownWidth(text: []const u8) usize {
+    var width: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) {
+        if (text[i] == '\r' and i + 1 < text.len and text[i + 1] == '\n') {
+            width += 1;
+            i += 2;
+        } else if (text[i] == '\r' or text[i] == '\n' or text[i] < 0x20 or text[i] == 0x7f) {
+            width += 1;
+            i += 1;
+        } else {
+            const cp = codePointAt(text, i);
+            width += cp.width;
+            i += cp.len;
+        }
     }
     return width;
 }
@@ -1015,6 +1034,22 @@ test "editor displays newlines safely when terminal width is unknown" {
     try std.testing.expectEqualStrings("first\nsecond", line_alloc.written());
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "first↵second") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "first\nsecond") == null);
+}
+
+test "editor backspace keeps unknown-width CRLF display aligned" {
+    var line_alloc = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer line_alloc.deinit();
+    var out = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer out.deinit();
+    var editor = LineEditor.init(&line_alloc, &out.writer, null, null);
+    defer editor.deinit();
+
+    try editor.appendSlice("a\r\n");
+    out.clearRetainingCapacity();
+    try editor.backspace();
+
+    try std.testing.expectEqualStrings("a", line_alloc.written());
+    try std.testing.expectEqualStrings(terminal.backspace_echo, out.written());
 }
 
 test "editor forces the wrap when text ends exactly at the right edge" {
