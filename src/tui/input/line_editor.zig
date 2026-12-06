@@ -138,12 +138,12 @@ pub const LineEditor = struct {
     /// Deletes the code point before the cursor.
     pub fn backspace(self: *LineEditor) !void {
         if (self.cursor == 0) return;
-        try self.deleteRange(self.cursor - backspaceLen(self.line_alloc.written()[0..self.cursor]), self.cursor);
+        try self.deleteRange(self.cursor - self.backspaceLen(self.line_alloc.written()[0..self.cursor]), self.cursor);
     }
 
     /// Deletes the code point under the cursor.
     pub fn deleteForward(self: *LineEditor) !void {
-        try self.deleteRange(self.cursor, nextCodePointEnd(self.line_alloc.written(), self.cursor));
+        try self.deleteRange(self.cursor, self.nextCodePointEnd(self.line_alloc.written(), self.cursor));
     }
 
     /// Deletes back to the start of the word before the cursor.
@@ -222,22 +222,43 @@ pub const LineEditor = struct {
         try self.refresh(old_prefix_width);
     }
 
+    /// True when `pos` is covered by a paste block, which stands in for a
+    /// multi-character run and is always edited as one unit.
+    fn inPasteBlock(self: *const LineEditor, pos: usize) bool {
+        for (self.paste_blocks.items) |block| {
+            if (pos >= block.start and pos < block.end) return true;
+        }
+        return false;
+    }
+
+    /// True when the adjacent bytes `first` and `first + 1` belong to the same
+    /// deletion unit. A CRLF pair that straddles a paste-block boundary is not
+    /// one unit, so deleting it never reaches outside the byte it targets.
+    fn joinable(self: *const LineEditor, first: usize) bool {
+        return self.inPasteBlock(first) == self.inPasteBlock(first + 1);
+    }
+
     /// Bytes to remove from the end of `text` so that a complete UTF-8 code
     /// point is deleted: walks back over continuation bytes and removes them
-    /// together with the preceding lead byte. Falls back to a single byte
-    /// when the trailing byte is not a valid lead byte.
-    fn backspaceLen(text: []const u8) usize {
-        if (text.len >= 2 and text[text.len - 2] == '\r' and text[text.len - 1] == '\n') return 2;
+    /// together with the preceding lead byte. A CRLF pair counts as one unit
+    /// only when both bytes belong to the same paste block or to unblocked
+    /// text. Falls back to a single byte when the trailing byte is not a valid
+    /// lead byte.
+    fn backspaceLen(self: *const LineEditor, text: []const u8) usize {
+        if (text.len >= 2 and text[text.len - 2] == '\r' and text[text.len - 1] == '\n' and
+            self.joinable(text.len - 2)) return 2;
         var n: usize = 1;
         while (n < text.len and text[text.len - n] & 0xC0 == 0x80) n += 1;
         return n;
     }
 
     /// Offset just past the code point starting at `pos`, skipping any
-    /// continuation bytes so the cursor never splits a UTF-8 sequence.
-    fn nextCodePointEnd(text: []const u8, pos: usize) usize {
+    /// continuation bytes so the cursor never splits a UTF-8 sequence. A CRLF
+    /// pair is one unit only when both bytes share a paste-block state.
+    fn nextCodePointEnd(self: *const LineEditor, text: []const u8, pos: usize) usize {
         if (pos >= text.len) return text.len;
-        if (text[pos] == '\r' and pos + 1 < text.len and text[pos + 1] == '\n') return pos + 2;
+        if (text[pos] == '\r' and pos + 1 < text.len and text[pos + 1] == '\n' and
+            self.joinable(pos)) return pos + 2;
         var end = pos + 1;
         while (end < text.len and text[end] & 0xC0 == 0x80) end += 1;
         return end;
@@ -280,7 +301,7 @@ pub const LineEditor = struct {
         for (self.paste_blocks.items) |block| {
             if (self.cursor > block.start and self.cursor <= block.end) return self.moveTo(block.start);
         }
-        try self.moveTo(self.cursor - backspaceLen(self.line_alloc.written()[0..self.cursor]));
+        try self.moveTo(self.cursor - self.backspaceLen(self.line_alloc.written()[0..self.cursor]));
     }
 
     /// Moves the cursor one code point to the right.
@@ -288,7 +309,7 @@ pub const LineEditor = struct {
         for (self.paste_blocks.items) |block| {
             if (self.cursor >= block.start and self.cursor < block.end) return self.moveTo(block.end);
         }
-        try self.moveTo(nextCodePointEnd(self.line_alloc.written(), self.cursor));
+        try self.moveTo(self.nextCodePointEnd(self.line_alloc.written(), self.cursor));
     }
 
     pub fn moveHome(self: *LineEditor) !void {
