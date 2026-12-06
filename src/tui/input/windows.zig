@@ -148,6 +148,11 @@ fn readLineVirtual(
     const h_stdin = windows.GetStdHandle(STD_INPUT_HANDLE);
     var original_mode: windows.DWORD = undefined;
     if (windows.GetConsoleMode(h_stdin, &original_mode) == .FALSE) return error.Unsupported;
+    const original_input_code_page = windows.GetConsoleCP();
+    if (original_input_code_page == 0) return error.Unsupported;
+    // VT input is read as bytes, so pin the console's input encoding to UTF-8.
+    if (windows.SetConsoleCP(windows.CP_UTF8) == .FALSE) return error.Unsupported;
+    defer _ = windows.SetConsoleCP(original_input_code_page);
     if (windows.SetConsoleMode(h_stdin, original_mode | windows.ENABLE_VIRTUAL_TERMINAL_INPUT) == .FALSE) return error.Unsupported;
     defer _ = windows.SetConsoleMode(h_stdin, original_mode);
 
@@ -196,6 +201,7 @@ const windows = if (builtin.os.tag == .windows) struct {
     pub const WAIT_OBJECT_0: DWORD = 0;
     pub const WAIT_TIMEOUT: DWORD = 258;
     pub const ENABLE_VIRTUAL_TERMINAL_INPUT: DWORD = 0x0200;
+    pub const CP_UTF8: u32 = 65001;
     pub const KEY_EVENT: u16 = 0x0001;
     pub const LEFT_CTRL_PRESSED: DWORD = 0x0008;
     pub const RIGHT_CTRL_PRESSED: DWORD = 0x0004;
@@ -227,6 +233,8 @@ const windows = if (builtin.os.tag == .windows) struct {
     pub extern "kernel32" fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: DWORD) callconv(.winapi) DWORD;
     pub extern "kernel32" fn GetConsoleMode(hConsoleHandle: HANDLE, lpMode: *DWORD) callconv(.winapi) BOOL;
     pub extern "kernel32" fn SetConsoleMode(hConsoleHandle: HANDLE, dwMode: DWORD) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn GetConsoleCP() callconv(.winapi) u32;
+    pub extern "kernel32" fn SetConsoleCP(wCodePageID: u32) callconv(.winapi) BOOL;
 } else void{};
 
 const STD_INPUT_HANDLE: u32 = @bitCast(@as(i32, -10));

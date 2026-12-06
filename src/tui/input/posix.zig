@@ -315,7 +315,7 @@ test "readLineFrom inserts bracketed paste as exact data without interpreting it
     var editor = line_editor.LineEditor.init(&line_alloc, &out.writer, null, 80);
     defer editor.deinit();
     editor.multiline_enabled = true;
-    const payload = "/command\r\n@file\n\x1b[31m\n";
+    const payload = "/command\r\n@file\nhéllo 🧪\n\x1b[31m\n";
     var source: TestSource = .{ .events = &input("\x1b[200~" ++ payload ++ "\x1b[201~\r") };
 
     const result = try readLineFrom(allocator, std.testing.io, &editor, &source, false);
