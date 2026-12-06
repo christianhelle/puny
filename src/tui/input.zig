@@ -44,6 +44,7 @@ pub fn readLine(
     defer cancel.setRawMode(false) catch {};
 
     var editor = try promptEditor(line_alloc, stdout_writer, history, terminal.terminalWidth(), initial_text, options.slash);
+    defer editor.deinit();
     const result = if (builtin.os.tag == .windows)
         try windows_impl.readLineWindows(allocator, io, &editor)
     else
@@ -63,6 +64,7 @@ fn promptEditor(
 ) !line_editor.LineEditor {
     var editor = line_editor.LineEditor.init(line_alloc, stdout_writer, history, width);
     editor.slash = slash;
+    editor.multiline_enabled = true;
     if (initial_text.len > 0) try editor.appendSlice(initial_text);
     return editor;
 }
@@ -151,6 +153,7 @@ fn readPlainLine(
     defer C.setRawMode(false) catch {};
 
     var editor = line_editor.LineEditor.initWithPrompt(line_alloc, stdout_writer, null, width, prompt);
+    defer editor.deinit();
     editor.mentions_enabled = false;
 
     return switch (try C.readRaw(allocator, io, &editor)) {
