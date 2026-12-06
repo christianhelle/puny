@@ -279,7 +279,8 @@ pub fn completeSlash(allocator: std.mem.Allocator, io: std.Io, editor: *line_edi
 }
 
 /// Keys the picker understands. `tab` accepts and keeps editing, `enter`
-/// accepts and submits.
+/// accepts and submits. `paste` reports a bracketed paste that was consumed
+/// whole, so its payload never reaches the prompt as keys.
 pub const Key = union(enum) {
     up,
     down,
@@ -288,6 +289,7 @@ pub const Key = union(enum) {
     escape,
     backspace,
     char: u8,
+    paste,
     unknown,
 };
 
@@ -378,6 +380,9 @@ pub const State = struct {
                 return .{ .accept = .{ .submit = true } };
             },
             .escape, .unknown => return .cancel,
+            // The paste payload was already consumed, so nothing in it can
+            // filter the list, close the picker, or submit the prompt.
+            .paste => return .ignore,
         }
     }
 };
@@ -576,6 +581,10 @@ const WindowsVtSource = struct {
     }
 };
 
+/// End marker of a bracketed paste, so a paste can be consumed whole instead
+/// of being read key by key.
+const paste_end = "\x1b[201~";
+
 fn readVtKey(source: anytype) Key {
     const byte = source.read() orelse return .unknown;
     if (byte != 0x1b) return decodeByte(byte);
@@ -584,8 +593,16 @@ fn readVtKey(source: anytype) Key {
         if (second == 'O') _ = source.readWithTimeout();
         return .escape;
     }
+    var params: [8]u8 = undefined;
+    var len: usize = 0;
     while (source.readWithTimeout()) |next| {
         if (next >= 0x40 and next <= 0x7e) {
+            // A bracketed paste is one unit: consume its payload and the end
+            // marker here so its newlines never reach the prompt as keys.
+            if (next == '~' and std.mem.eql(u8, params[0..len], "200")) {
+                skipPastePayload(source);
+                return .paste;
+            }
             return switch (next) {
                 'A' => .up,
                 'B' => .down,
@@ -593,8 +610,27 @@ fn readVtKey(source: anytype) Key {
             };
         }
         if (next < 0x20 or next > 0x3f) return .unknown;
+        if (len < params.len) {
+            params[len] = next;
+            len += 1;
+        }
     }
     return .unknown;
+}
+
+/// Reads and discards a bracketed paste payload through its end marker so the
+/// bytes are never treated as picker keys. Blocks like an ordinary read, since
+/// the end marker always arrives, and stops at end of input.
+fn skipPastePayload(source: anytype) void {
+    var matched: usize = 0;
+    while (source.read()) |byte| {
+        if (byte == paste_end[matched]) {
+            matched += 1;
+            if (matched == paste_end.len) return;
+        } else {
+            matched = if (byte == paste_end[0]) 1 else 0;
+        }
+    }
 }
 
 /// Maps a single input byte to a picker key.
@@ -945,6 +981,36 @@ test "VT picker filters and accepts a command with Enter" {
     try std.testing.expectEqual(Key.down, readVtKey(&arrows));
     try std.testing.expectEqual(Key.tab, readVtKey(&arrows));
     try std.testing.expectEqual(Key.escape, readVtKey(&arrows));
+}
+
+test "a bracketed paste is consumed whole and never reaches the picker" {
+    const Source = struct {
+        bytes: []const u8,
+        pos: usize = 0,
+        fn read(self: *@This()) ?u8 {
+            if (self.pos == self.bytes.len) return null;
+            defer self.pos += 1;
+            return self.bytes[self.pos];
+        }
+        fn readWithTimeout(self: *@This()) ?u8 {
+            return self.read();
+        }
+    };
+    var source = Source{ .bytes = "\x1b[200~/model\r\nmore\ttext\x1b[201~" };
+
+    try std.testing.expectEqual(Key.paste, readVtKey(&source));
+    // Every payload byte was consumed, so the next key comes after the marker.
+    try std.testing.expectEqual(@as(?u8, null), source.read());
+}
+
+test "a paste does not submit or cancel the picker" {
+    var state = try State.init(std.testing.allocator, &test_items);
+    defer state.deinit(std.testing.allocator);
+    const before = state.match_indices.items.len;
+
+    try expectStep(.ignore, try state.apply(std.testing.allocator, &test_items, .paste));
+    try std.testing.expectEqual(before, state.match_indices.items.len);
+    try std.testing.expectEqual(@as(usize, 0), state.filter.items.len);
 }
 
 test "decodeByte maps the picker's keys" {
