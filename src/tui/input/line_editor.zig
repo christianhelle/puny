@@ -37,6 +37,14 @@ pub const LineEditor = struct {
     /// such as a URL or an API key.
     prompt: []const u8,
     paste_blocks: std.ArrayList(PasteBlock) = .empty,
+    /// Paste blocks of the draft the history navigation left behind, so the
+    /// draft comes back with its multiline pastes still compact and removable
+    /// as one unit. Offsets refer to that draft's text, which is restored
+    /// verbatim. Historical entries still come back as unblocked text.
+    draft_blocks: std.ArrayList(PasteBlock) = .empty,
+    /// Length of the draft those blocks belong to, so a stash can never be
+    /// applied to text of a different shape.
+    draft_len: usize = 0,
     multiline_enabled: bool = false,
 
     /// The chat prompt's text in front of the input.
@@ -133,6 +141,7 @@ pub const LineEditor = struct {
 
     pub fn deinit(self: *LineEditor) void {
         self.paste_blocks.deinit(self.line_alloc.allocator);
+        self.draft_blocks.deinit(self.line_alloc.allocator);
     }
 
     /// Deletes the code point before the cursor.
@@ -267,14 +276,31 @@ pub const LineEditor = struct {
     pub fn historyPrevious(self: *LineEditor) !void {
         const h = self.history orelse return;
         const current = self.line_alloc.written();
-        const replacement = h.previous(current) orelse h.currentDraft() orelse return;
-        try self.replace(replacement);
+        const leaving_draft = h.currentDraft() == null;
+        const entry = h.previous(current);
+        if (leaving_draft and entry != null) self.stashDraftBlocks();
+        const replacement = entry orelse h.currentDraft() orelse return;
+        try self.replace(replacement, entry == null);
     }
 
     pub fn historyNext(self: *LineEditor) !void {
         const h = self.history orelse return;
-        const replacement = h.next() orelse h.currentDraft() orelse return;
-        try self.replace(replacement);
+        const entry = h.next();
+        const replacement = entry orelse h.currentDraft() orelse return;
+        try self.replace(replacement, entry == null);
+    }
+
+    /// Remembers the draft's paste blocks before history navigation replaces
+    /// it, so going back down to the draft shows its multiline pastes as the
+    /// same compact, whole-block deletion units.
+    fn stashDraftBlocks(self: *LineEditor) void {
+        self.draft_blocks.clearRetainingCapacity();
+        self.draft_len = self.line_alloc.written().len;
+        self.draft_blocks.appendSlice(self.line_alloc.allocator, self.paste_blocks.items) catch {
+            // Losing the metadata only costs the compaction, not the text, so
+            // a full allocation failure must not abort navigation.
+            self.draft_blocks.clearRetainingCapacity();
+        };
     }
 
     /// Applies a decoded editing key.
@@ -380,8 +406,13 @@ pub const LineEditor = struct {
         try self.stdout_writer.flush();
     }
 
-    fn replace(self: *LineEditor, text: []const u8) !void {
+    /// Replaces the buffer from history navigation. `restore_draft` puts back
+    /// the paste blocks stashed when the draft was left, so a multiline paste
+    /// in the draft stays one compact block. Historical entries always come
+    /// back as plain unblocked text.
+    fn replace(self: *LineEditor, text: []const u8, restore_draft: bool) !void {
         self.paste_blocks.clearRetainingCapacity();
+        if (restore_draft) self.restoreDraftBlocks(text);
         self.line_alloc.clearRetainingCapacity();
         try self.line_alloc.writer.writeAll(text);
         self.cursor = text.len;
@@ -395,6 +426,21 @@ pub const LineEditor = struct {
             return;
         }
         try self.redraw();
+    }
+
+    /// Copies the stashed draft blocks back, keeping only the ones that still
+    /// fit the restored text so a stale stash can never make the editor index
+    /// outside the buffer.
+    fn restoreDraftBlocks(self: *LineEditor, text: []const u8) void {
+        defer {
+            self.draft_blocks.clearRetainingCapacity();
+            self.draft_len = 0;
+        }
+        if (text.len != self.draft_len) return;
+        for (self.draft_blocks.items) |block| {
+            if (block.end > text.len or block.start >= block.end) continue;
+            self.paste_blocks.append(self.line_alloc.allocator, block) catch return;
+        }
     }
 
     /// Moves the terminal cursor down to the last row the input occupies
@@ -1320,6 +1366,60 @@ test "history replacement restores multiline text as editable unblocked text" {
     try std.testing.expectEqual(@as(usize, 0), editor.paste_blocks.items.len);
     try editor.backspace();
     try std.testing.expectEqualStrings("first\nsecon", line_alloc.written());
+}
+
+test "history navigation brings the draft back with its paste blocks intact" {
+    var history = prompt_history.History.init(std.testing.allocator, "");
+    defer history.deinit();
+    try history.add("earlier");
+
+    var line_alloc = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer line_alloc.deinit();
+    var out = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer out.deinit();
+    var editor = LineEditor.init(&line_alloc, &out.writer, &history, 80);
+    defer editor.deinit();
+
+    try editor.appendSlice("draft ");
+    try editor.appendPaste("one\ntwo");
+    const draft_len = line_alloc.written().len;
+    try std.testing.expectEqual(@as(usize, 1), editor.paste_blocks.items.len);
+
+    try editor.historyPrevious();
+    try std.testing.expectEqualStrings("earlier", line_alloc.written());
+    try std.testing.expectEqual(@as(usize, 0), editor.paste_blocks.items.len);
+
+    try editor.historyNext();
+    try std.testing.expectEqualStrings("draft one\ntwo", line_alloc.written());
+    try std.testing.expectEqual(draft_len, line_alloc.written().len);
+    try std.testing.expectEqual(@as(usize, 1), editor.paste_blocks.items.len);
+    try std.testing.expectEqual(@as(usize, "draft ".len), editor.paste_blocks.items[0].start);
+    try std.testing.expectEqual(draft_len, editor.paste_blocks.items[0].end);
+
+    // The restored block still deletes as one unit and stays compact.
+    try editor.backspace();
+    try std.testing.expectEqualStrings("draft ", line_alloc.written());
+    try std.testing.expectEqual(@as(usize, 0), editor.paste_blocks.items.len);
+}
+
+test "history entries come back as unblocked text after a draft with a paste" {
+    var history = prompt_history.History.init(std.testing.allocator, "");
+    defer history.deinit();
+    try history.add("first\r\nsecond");
+    try history.add("later");
+
+    var line_alloc = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer line_alloc.deinit();
+    var out = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer out.deinit();
+    var editor = LineEditor.init(&line_alloc, &out.writer, &history, 80);
+    defer editor.deinit();
+
+    try editor.appendPaste("draft\npaste");
+    try editor.historyPrevious();
+    try editor.historyPrevious();
+    try std.testing.expectEqualStrings("first\r\nsecond", line_alloc.written());
+    try std.testing.expectEqual(@as(usize, 0), editor.paste_blocks.items.len);
 }
 
 test "editor methods work when called out of line" {
