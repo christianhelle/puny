@@ -1003,6 +1003,40 @@ test "a bracketed paste is consumed whole and never reaches the picker" {
     try std.testing.expectEqual(@as(?u8, null), source.read());
 }
 
+test "a bracketed paste does not cancel filtering or submit its payload" {
+    const Source = struct {
+        bytes: []const u8,
+        pos: usize = 0,
+        fn read(self: *@This()) ?u8 {
+            if (self.pos == self.bytes.len) return null;
+            defer self.pos += 1;
+            return self.bytes[self.pos];
+        }
+        fn readWithTimeout(self: *@This()) ?u8 {
+            return self.read();
+        }
+    };
+    const Reader = struct {
+        source: Source,
+        fn read(self: *@This()) Key {
+            return readVtKey(&self.source);
+        }
+    };
+    const items = [_]completion.Item{
+        .{ .name = "/stats", .hint = "", .description = "Statistics", .kind = .command, .takes_arg = false },
+        .{ .name = "/start", .hint = "", .description = "Start", .kind = .command, .takes_arg = false },
+    };
+    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer output.deinit();
+    var reader = Reader{ .source = .{ .bytes = "sta\x1b[200~/quit\r\n\x1b[201~ts\r" } };
+
+    const accepted = (try runPicker(std.testing.allocator, &output.writer, &reader, &items, 80)).?;
+    defer std.testing.allocator.free(accepted.text);
+    try std.testing.expectEqualStrings("/stats", accepted.text);
+    try std.testing.expect(accepted.submit);
+    try std.testing.expectEqual(reader.source.bytes.len, reader.source.pos);
+}
+
 test "a paste does not submit or cancel the picker" {
     var state = try State.init(std.testing.allocator, &test_items);
     defer state.deinit(std.testing.allocator);
