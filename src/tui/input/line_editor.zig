@@ -1422,6 +1422,80 @@ test "history entries come back as unblocked text after a draft with a paste" {
     try std.testing.expectEqual(@as(usize, 0), editor.paste_blocks.items.len);
 }
 
+test "backspace keeps a carriage return whose CRLF partner starts a paste block" {
+    var line_alloc = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer line_alloc.deinit();
+    var out = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer out.deinit();
+    var editor = LineEditor.init(&line_alloc, &out.writer, null, 80);
+    defer editor.deinit();
+
+    // The \r is typed text; the block begins at the \n, so the pair is not
+    // one deletion unit and only the block's newline goes.
+    try editor.appendSlice("a\r");
+    try editor.appendPaste("\n");
+    try std.testing.expectEqual(@as(usize, 1), editor.paste_blocks.items.len);
+
+    try editor.backspace();
+
+    try std.testing.expectEqualStrings("a\r", line_alloc.written());
+    try std.testing.expectEqual(@as(usize, 0), editor.paste_blocks.items.len);
+}
+
+test "backspace still removes an unblocked CRLF as one unit" {
+    var line_alloc = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer line_alloc.deinit();
+    var out = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer out.deinit();
+    var editor = LineEditor.init(&line_alloc, &out.writer, null, 80);
+    defer editor.deinit();
+
+    try editor.appendSlice("a\r\n");
+    try editor.backspace();
+
+    try std.testing.expectEqualStrings("a", line_alloc.written());
+}
+
+test "deleteForward keeps a newline whose carriage return ends a paste block" {
+    var line_alloc = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer line_alloc.deinit();
+    var out = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer out.deinit();
+    var editor = LineEditor.init(&line_alloc, &out.writer, null, 80);
+    defer editor.deinit();
+
+    // The block covers "\nb"; the \r in front of it is outside, so deleting
+    // forward from the \r must not swallow the block's newline.
+    try editor.appendSlice("a\r");
+    try editor.appendPaste("\nb");
+    try editor.moveHome();
+    try editor.moveRight();
+    try std.testing.expectEqual(@as(usize, 1), editor.cursor);
+
+    try editor.deleteForward();
+
+    try std.testing.expectEqualStrings("a\nb", line_alloc.written());
+    try std.testing.expectEqual(@as(usize, 1), editor.paste_blocks.items[0].start);
+    try std.testing.expectEqual(@as(usize, 3), editor.paste_blocks.items[0].end);
+}
+
+test "a CRLF that straddles a paste block renders as two separate units" {
+    var line_alloc = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer line_alloc.deinit();
+    var out = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer out.deinit();
+    var editor = LineEditor.init(&line_alloc, &out.writer, null, 80);
+    defer editor.deinit();
+
+    try editor.appendSlice("a\r");
+    try editor.appendPaste("\nb");
+    try editor.redraw();
+
+    // The lone carriage return is escaped and the block still renders compact.
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "a␍[pasted 2 lines]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "a\r\nb") == null);
+}
+
 test "editor methods work when called out of line" {
     const allocator = std.testing.allocator;
     var line_alloc: std.Io.Writer.Allocating = .init(allocator);
