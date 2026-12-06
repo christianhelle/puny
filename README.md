@@ -422,6 +422,22 @@ The prompt supports shell-style (readline) editing:
 | `Esc` `Esc`                                               | Cancel                                                            |
 | `Ctrl+Z`                                                  | Suspend Puny (Linux and macOS); resume with `fg`                  |
 
+Press `Shift+Enter` to insert a newline when the terminal reports the modified
+key distinctly. Bracketed multiline pastes appear as a compact `[pasted N lines]`
+block; use Backspace or Delete beside it to remove the whole paste, then type or
+paste replacement text. The submitted prompt and prompt history retain the
+paste's exact bytes, including CR/LF and a trailing newline. Plain `Enter` still
+submits.
+
+Multiline paste detection requires terminal support for bracketed paste (enabled
+only while the interactive chat prompt is active). Terminals that do not mark
+pastes cannot be distinguished reliably from typed input, so a pasted newline
+may submit the prompt. Some terminals also send `Shift+Enter` as ordinary Enter;
+in those terminals it submits instead of inserting a newline. Piped input and
+other prompts keep their existing single-line behavior. If the terminal width
+cannot be queried, newlines in editable text are shown as `↵` so they remain
+visible without writing terminal control characters.
+
 You can keep typing while Puny works. The `>` input stays on the bottom row with the
 usual editing keys (prompt history is only available at the normal prompt), and the
 agent's output scrolls above it. Pressing `Enter` queues the line: the bar counts it,
