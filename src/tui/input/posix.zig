@@ -174,14 +174,6 @@ fn handleSpecialCsi(editor: *line_editor.LineEditor, source: anytype, sequence: 
         try readBracketedPaste(editor, source);
         return true;
     }
-    if (editor.multiline_enabled and sequence.final == 'u' and std.mem.eql(u8, params, "13;2")) {
-        try editor.appendSlice("\n");
-        return true;
-    }
-    if (editor.multiline_enabled and sequence.final == '~' and std.mem.eql(u8, params, "13;2")) {
-        try editor.appendSlice("\n");
-        return true;
-    }
     return false;
 }
 
@@ -343,7 +335,7 @@ test "readLineFrom reports EOF inside bracketed paste instead of dropping it" {
     try std.testing.expectEqualStrings("before", line_alloc.written());
 }
 
-test "readLineFrom recognizes reported Shift+Enter while plain Enter submits" {
+test "readLineFrom ignores modified Enter reports while plain Enter submits" {
     const allocator = std.testing.allocator;
     var line_alloc = std.Io.Writer.Allocating.init(allocator);
     defer line_alloc.deinit();
@@ -352,11 +344,11 @@ test "readLineFrom recognizes reported Shift+Enter while plain Enter submits" {
     var editor = line_editor.LineEditor.init(&line_alloc, &out.writer, null, 80);
     defer editor.deinit();
     editor.multiline_enabled = true;
-    var source: TestSource = .{ .events = &input("first\x1b[13;2usecond\r") };
+    var source: TestSource = .{ .events = &input("first\x1b[13;2u\x1b[13;2~second\r") };
 
     const result = try readLineFrom(allocator, std.testing.io, &editor, &source, false);
 
-    try std.testing.expectEqualStrings("first\nsecond", result.submitted);
+    try std.testing.expectEqualStrings("firstsecond", result.submitted);
 }
 
 test "readLineFrom restores bracketed paste mode on cancellation and read errors" {

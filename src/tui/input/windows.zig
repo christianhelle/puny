@@ -57,10 +57,6 @@ fn readLineWindowsLegacy(
         }
         switch (vk) {
             windows.VK_RETURN => {
-                if (editor.multiline_enabled and (key_event.dwControlKeyState & windows.SHIFT_PRESSED) != 0) {
-                    try editor.appendSlice("\n");
-                    continue;
-                }
                 try editor.moveEnd();
                 return .{ .submitted = editor.line_alloc.written() };
             },
@@ -139,7 +135,7 @@ fn readLineWindowsLegacy(
 }
 
 /// Uses the console's VT input stream only for the chat prompt, where it can
-/// preserve bracketed-paste boundaries and modified Enter sequences.
+/// preserve bracketed-paste boundaries.
 fn readLineVirtual(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -197,7 +193,6 @@ const windows = if (builtin.os.tag == .windows) struct {
     pub const VK_RETURN: u16 = 0x0D;
     pub const VK_BACK: u16 = 0x08;
     pub const VK_ESCAPE: u16 = 0x1B;
-    pub const SHIFT_PRESSED: DWORD = 0x0010;
     pub const WAIT_OBJECT_0: DWORD = 0;
     pub const WAIT_TIMEOUT: DWORD = 258;
     pub const ENABLE_VIRTUAL_TERMINAL_INPUT: DWORD = 0x0200;
