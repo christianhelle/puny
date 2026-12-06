@@ -95,14 +95,20 @@ pub const LineEditor = struct {
 
         try self.paste_blocks.ensureUnusedCapacity(self.line_alloc.allocator, 1);
         const start = self.cursor;
+        const old_prefix_width = try self.prefixWidth();
         try self.insertSlice(bytes, false, false);
         self.paste_blocks.appendAssumeCapacity(.{ .start = start, .end = start + bytes.len });
-        try self.refresh(self.prefixWidth());
+        std.mem.sort(PasteBlock, self.paste_blocks.items, {}, struct {
+            fn lessThan(_: void, a: PasteBlock, b: PasteBlock) bool {
+                return a.start < b.start;
+            }
+        }.lessThan);
+        try self.refresh(old_prefix_width);
     }
 
     fn insertSlice(self: *LineEditor, bytes: []const u8, echo_plain: bool, redraw_after: bool) !void {
         const old_len = self.line_alloc.written().len;
-        const old_prefix_width = self.prefixWidth();
+        const old_prefix_width = try self.prefixWidth();
         for (self.paste_blocks.items) |*block| {
             if (block.start >= self.cursor) {
                 block.start += bytes.len;
@@ -115,7 +121,9 @@ pub const LineEditor = struct {
         @memcpy(text[self.cursor..][0..bytes.len], bytes);
         self.cursor += bytes.len;
         std.debug.assert(self.cursor <= text.len);
-        if (echo_plain and self.width == null and self.cursor == text.len) {
+        const plain_echo = std.mem.indexOfAny(u8, bytes, "\r\n") == null and
+            std.mem.indexOfAny(u8, bytes, "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0b\x0c\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x7f") == null;
+        if (echo_plain and plain_echo and self.width == null and self.cursor == text.len) {
             try self.stdout_writer.writeAll(bytes);
             try self.stdout_writer.flush();
             return;
@@ -188,7 +196,7 @@ pub const LineEditor = struct {
         const deletes_block = for (self.paste_blocks.items) |block| {
             if (start <= block.start and end >= block.end) break true;
         } else false;
-        const old_prefix_width = self.prefixWidth();
+        const old_prefix_width = try self.prefixWidth();
         var block_index: usize = 0;
         while (block_index < self.paste_blocks.items.len) {
             const block = &self.paste_blocks.items[block_index];
@@ -219,6 +227,7 @@ pub const LineEditor = struct {
     /// together with the preceding lead byte. Falls back to a single byte
     /// when the trailing byte is not a valid lead byte.
     fn backspaceLen(text: []const u8) usize {
+        if (text.len >= 2 and text[text.len - 2] == '\r' and text[text.len - 1] == '\n') return 2;
         var n: usize = 1;
         while (n < text.len and text[text.len - n] & 0xC0 == 0x80) n += 1;
         return n;
@@ -228,6 +237,7 @@ pub const LineEditor = struct {
     /// continuation bytes so the cursor never splits a UTF-8 sequence.
     fn nextCodePointEnd(text: []const u8, pos: usize) usize {
         if (pos >= text.len) return text.len;
+        if (text[pos] == '\r' and pos + 1 < text.len and text[pos + 1] == '\n') return pos + 2;
         var end = pos + 1;
         while (end < text.len and text[end] & 0xC0 == 0x80) end += 1;
         return end;
@@ -299,16 +309,23 @@ pub const LineEditor = struct {
         try self.moveTo(nextWordEnd(self.line_alloc.written(), self.cursor));
     }
 
-    fn moveTo(self: *LineEditor, pos: usize) !void {
+    fn moveTo(self: *LineEditor, requested_pos: usize) !void {
+        var pos = requested_pos;
         std.debug.assert(pos <= self.line_alloc.written().len);
+        for (self.paste_blocks.items) |block| {
+            if (pos > block.start and pos < block.end) {
+                pos = if (pos < self.cursor) block.start else block.end;
+                break;
+            }
+        }
         if (pos == self.cursor) return;
         if (self.width != null) {
             self.cursor = pos;
             return self.redraw();
         }
-        const old_prefix_width = self.prefixWidth();
+        const old_prefix_width = try self.prefixWidth();
         self.cursor = pos;
-        const new_prefix_width = self.prefixWidth();
+        const new_prefix_width = try self.prefixWidth();
         if (new_prefix_width < old_prefix_width) {
             try self.stdout_writer.print(terminal.cursor_left, .{old_prefix_width - new_prefix_width});
         } else if (new_prefix_width > old_prefix_width) {
@@ -318,9 +335,11 @@ pub const LineEditor = struct {
     }
 
     /// Display width of the text before the cursor.
-    fn prefixWidth(self: *LineEditor) usize {
+    fn prefixWidth(self: *LineEditor) !usize {
         std.debug.assert(self.cursor <= self.line_alloc.written().len);
-        return textWidth(self.line_alloc.written()[0..self.cursor]);
+        var display = try self.displayText();
+        defer display.text.deinit();
+        return textWidth(display.text.written()[0..display.cursor]);
     }
 
     /// Shows the buffer after an edit. Without a known width there is no
@@ -362,8 +381,10 @@ pub const LineEditor = struct {
     /// (like the file picker) clears the whole wrapped prompt.
     pub fn parkAtInputEnd(self: *LineEditor) !void {
         const width = self.width orelse return;
+        var display = try self.displayText();
+        defer display.text.deinit();
         const start_col = markdown.displayWidth(self.prompt);
-        const info = rowsNeeded(start_col, width, self.line_alloc.written());
+        const info = rowsNeeded(start_col, width, display.text.written());
         const end_rows = info.rows + @intFromBool(info.ends_at_edge);
         if (end_rows <= self.cursor_rows) return;
         try self.stdout_writer.print(terminal.cursor_down, .{end_rows - self.cursor_rows});
@@ -409,7 +430,7 @@ pub const LineEditor = struct {
         }
         try self.stdout_writer.writeAll(terminal.erase_display);
         try self.stdout_writer.writeAll(self.prompt);
-        try self.stdout_writer.writeAll(display.text.written());
+        try writeMentionHighlighted(self.stdout_writer, display.text.written());
 
         const text = display.text.written();
         const start_col = markdown.displayWidth(self.prompt);
@@ -456,7 +477,7 @@ pub const LineEditor = struct {
             if (self.cursor == source_index) cursor = display.written().len;
             if (block_index < self.paste_blocks.items.len and self.paste_blocks.items[block_index].start == source_index) {
                 const block = self.paste_blocks.items[block_index];
-                const lines = 1 + std.mem.count(u8, source[block.start..block.end], "\n");
+                const lines = countLines(source[block.start..block.end]);
                 try display.writer.print("[pasted {d} lines]", .{lines});
                 source_index = block.end;
                 if (self.cursor == source_index) cursor = display.written().len;
@@ -464,19 +485,46 @@ pub const LineEditor = struct {
                 continue;
             }
             const byte = source[source_index];
-            if (byte == '\n' or byte == '\r') {
-                try display.writer.writeAll("↵");
+            if (byte == '\r' and source_index + 1 < source.len and source[source_index + 1] == '\n') {
+                if (self.cursor == source_index + 1) cursor = display.written().len;
+                try display.writer.writeAll(if (self.width != null) "\r\n" else "↵");
+                source_index += 2;
+                if (self.cursor == source_index) cursor = display.written().len;
+            } else if (byte == '\n') {
+                try display.writer.writeAll(if (self.width != null) "\r\n" else "↵");
+                source_index += 1;
+            } else if (byte == '\r') {
+                try display.writer.writeAll("␍");
+                source_index += 1;
             } else if (byte < 0x20 or byte == 0x7f) {
                 try display.writer.writeAll("�");
+                source_index += 1;
             } else {
                 try display.writer.writeByte(byte);
+                source_index += 1;
             }
-            source_index += 1;
         }
         if (cursor == null) cursor = display.written().len;
         return .{ .text = display, .cursor = cursor.? };
     }
 };
+
+fn countLines(text: []const u8) usize {
+    var lines: usize = 1;
+    var i: usize = 0;
+    while (i < text.len) {
+        if (text[i] == '\r' and i + 1 < text.len and text[i + 1] == '\n') {
+            lines += 1;
+            i += 2;
+        } else if (text[i] == '\r' or text[i] == '\n') {
+            lines += 1;
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    return lines;
+}
 
 pub const RowsInfo = struct {
     /// Physical terminal rows the input area occupies.
@@ -540,6 +588,18 @@ pub fn rowsNeeded(start_col: usize, width: usize, text: []const u8) RowsInfo {
     var rows: usize = 1;
     var i: usize = 0;
     while (i < text.len) {
+        if (text[i] == '\r' and i + 1 < text.len and text[i + 1] == '\n') {
+            rows += 1;
+            col = 0;
+            i += 2;
+            continue;
+        }
+        if (text[i] == '\n') {
+            rows += 1;
+            col = 0;
+            i += 1;
+            continue;
+        }
         const cp = codePointAt(text, i);
         if (col + cp.width > width) {
             rows += 1;
@@ -653,6 +713,16 @@ test "rowsNeeded wide code point filling the row exactly flags pending wrap" {
     const info = rowsNeeded(2, 10, "abcdef😀");
     try std.testing.expectEqual(@as(usize, 1), info.rows);
     try std.testing.expect(info.ends_at_edge);
+}
+
+test "rowsNeeded starts a new physical row after LF and CRLF" {
+    const lf = rowsNeeded(2, 10, "first\nsecond");
+    try std.testing.expectEqual(@as(usize, 2), lf.rows);
+    try std.testing.expectEqual(@as(usize, 6), lf.col);
+
+    const crlf = rowsNeeded(2, 10, "first\r\nsecond");
+    try std.testing.expectEqual(@as(usize, 2), crlf.rows);
+    try std.testing.expectEqual(@as(usize, 6), crlf.col);
 }
 
 test "textWidth counts an incomplete lead byte as one column without swallowing the next byte" {
@@ -913,6 +983,40 @@ test "editor historyNext restores the draft and clears wrapped rows" {
     try std.testing.expectEqualStrings("\r\x1b[J> abcdefgh ", out.written());
 }
 
+test "editor renders manually inserted newlines as physical rows and edits across them" {
+    var line_alloc = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer line_alloc.deinit();
+    var out = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer out.deinit();
+    var editor = LineEditor.init(&line_alloc, &out.writer, null, 80);
+    defer editor.deinit();
+
+    try editor.appendSlice("first\nsecond");
+    try std.testing.expectEqual(@as(usize, 2), editor.cursor_rows);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "first\r\nsecond") != null);
+
+    try editor.moveHome();
+    for (0..5) |_| try editor.moveRight();
+    try editor.moveRight();
+    try editor.backspace();
+    try std.testing.expectEqualStrings("firstsecond", line_alloc.written());
+}
+
+test "editor displays newlines safely when terminal width is unknown" {
+    var line_alloc = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer line_alloc.deinit();
+    var out = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer out.deinit();
+    var editor = LineEditor.init(&line_alloc, &out.writer, null, null);
+    defer editor.deinit();
+
+    try editor.appendSlice("first\nsecond");
+
+    try std.testing.expectEqualStrings("first\nsecond", line_alloc.written());
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "first↵second") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "first\nsecond") == null);
+}
+
 test "editor forces the wrap when text ends exactly at the right edge" {
     const allocator = std.testing.allocator;
     var line_alloc: std.Io.Writer.Allocating = .init(allocator);
@@ -1089,6 +1193,10 @@ test "multiline paste is one cursor and deletion unit and accepts multiple block
     try editor.appendSlice(" middle ");
     try editor.appendPaste("three\nfour");
     try std.testing.expectEqual(@as(usize, 2), editor.paste_blocks.items.len);
+    try editor.moveWordLeft();
+    try std.testing.expectEqual(editor.paste_blocks.items[1].start, editor.cursor);
+    try editor.moveWordRight();
+    try std.testing.expectEqual(editor.paste_blocks.items[1].end, editor.cursor);
     try editor.backspace();
 
     try std.testing.expectEqualStrings("one\ntwo middle ", line_alloc.written());
@@ -1113,6 +1221,24 @@ test "multiline paste inserted at the cursor keeps surrounding text editable" {
     try editor.appendSlice("b");
     try std.testing.expectEqualStrings("aone\ntwobc", line_alloc.written());
     try std.testing.expectEqual(@as(usize, 8), editor.paste_blocks.items[0].end);
+}
+
+test "multiline paste blocks stay ordered when inserted before an existing block" {
+    var line_alloc = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer line_alloc.deinit();
+    var out = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer out.deinit();
+    var editor = LineEditor.init(&line_alloc, &out.writer, null, 80);
+    defer editor.deinit();
+
+    try editor.appendPaste("old\nblock");
+    try editor.moveHome();
+    try editor.appendPaste("new\nblock");
+
+    try std.testing.expectEqualStrings("new\nblockold\nblock", line_alloc.written());
+    try std.testing.expectEqual(@as(usize, 0), editor.paste_blocks.items[0].start);
+    try std.testing.expectEqual(@as(usize, 9), editor.paste_blocks.items[0].end);
+    try std.testing.expectEqual(@as(usize, 9), editor.paste_blocks.items[1].start);
 }
 
 test "history replacement restores multiline text as editable unblocked text" {
