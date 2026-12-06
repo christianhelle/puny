@@ -11,6 +11,8 @@ const keys = @import("./keys.zig");
 /// the entire input area (all wrapped rows) instead of echoing bytes, so
 /// editing works when the prompt spans multiple terminal rows.
 pub const LineEditor = struct {
+    const PasteBlock = struct { start: usize, end: usize };
+
     line_alloc: *std.Io.Writer.Allocating,
     stdout_writer: *std.Io.Writer,
     history: ?*prompt_history.History,
@@ -34,6 +36,8 @@ pub const LineEditor = struct {
     /// Text in front of the input, redrawn with it. Empty for plain prompts
     /// such as a URL or an API key.
     prompt: []const u8,
+    paste_blocks: std.ArrayList(PasteBlock) = .empty,
+    multiline_enabled: bool = false,
 
     /// The chat prompt's text in front of the input.
     pub const chat_prompt = prompts.prompt_text ++ " ";
@@ -79,20 +83,48 @@ pub const LineEditor = struct {
     /// the cursor and redraws once, so multi-byte input never flashes a
     /// redraw containing an incomplete sequence.
     pub fn appendSlice(self: *LineEditor, bytes: []const u8) !void {
+        return self.insertSlice(bytes, true, true);
+    }
+
+    /// Inserts paste data without interpreting it as commands or mentions.
+    /// Multiline data remains exact in the submission buffer, while its
+    /// terminal display is represented by one safe, removable block.
+    pub fn appendPaste(self: *LineEditor, bytes: []const u8) !void {
+        if (bytes.len == 0) return;
+        if (std.mem.indexOfAny(u8, bytes, "\r\n") == null) return self.insertSlice(bytes, false, true);
+
+        try self.paste_blocks.ensureUnusedCapacity(self.line_alloc.allocator, 1);
+        const start = self.cursor;
+        try self.insertSlice(bytes, false, false);
+        self.paste_blocks.appendAssumeCapacity(.{ .start = start, .end = start + bytes.len });
+        try self.refresh(self.prefixWidth());
+    }
+
+    fn insertSlice(self: *LineEditor, bytes: []const u8, echo_plain: bool, redraw_after: bool) !void {
         const old_len = self.line_alloc.written().len;
         const old_prefix_width = self.prefixWidth();
+        for (self.paste_blocks.items) |*block| {
+            if (block.start >= self.cursor) {
+                block.start += bytes.len;
+                block.end += bytes.len;
+            }
+        }
         try self.line_alloc.writer.writeAll(bytes);
         const text = self.line_alloc.written();
         std.mem.copyBackwards(u8, text[self.cursor + bytes.len ..], text[self.cursor..old_len]);
         @memcpy(text[self.cursor..][0..bytes.len], bytes);
         self.cursor += bytes.len;
         std.debug.assert(self.cursor <= text.len);
-        if (self.width == null and self.cursor == text.len) {
+        if (echo_plain and self.width == null and self.cursor == text.len) {
             try self.stdout_writer.writeAll(bytes);
             try self.stdout_writer.flush();
             return;
         }
-        try self.refresh(old_prefix_width);
+        if (redraw_after) try self.refresh(old_prefix_width);
+    }
+
+    pub fn deinit(self: *LineEditor) void {
+        self.paste_blocks.deinit(self.line_alloc.allocator);
     }
 
     /// Deletes the code point before the cursor.
@@ -136,18 +168,44 @@ pub const LineEditor = struct {
     }
 
     /// Removes `text[start..end]`, leaves the cursor at `start`, and redraws.
-    fn deleteRange(self: *LineEditor, start: usize, end: usize) !void {
-        std.debug.assert(start <= end);
-        std.debug.assert(end <= self.line_alloc.written().len);
-        if (start == end) return;
+    fn deleteRange(self: *LineEditor, requested_start: usize, requested_end: usize) !void {
+        std.debug.assert(requested_start <= requested_end);
+        std.debug.assert(requested_end <= self.line_alloc.written().len);
+        if (requested_start == requested_end) return;
+        var expanded_start = requested_start;
+        var expanded_end = requested_end;
+        for (self.paste_blocks.items) |block| {
+            if (expanded_start < block.end and expanded_end > block.start) {
+                expanded_start = @min(expanded_start, block.start);
+                expanded_end = @max(expanded_end, block.end);
+            }
+        }
         const text = self.line_alloc.written();
+        const start = expanded_start;
+        const end = expanded_end;
         const deleted_width = textWidth(text[start..end]);
         const at_end = self.cursor == end and end == text.len;
+        const deletes_block = for (self.paste_blocks.items) |block| {
+            if (start <= block.start and end >= block.end) break true;
+        } else false;
         const old_prefix_width = self.prefixWidth();
+        var block_index: usize = 0;
+        while (block_index < self.paste_blocks.items.len) {
+            const block = &self.paste_blocks.items[block_index];
+            if (block.start >= start and block.end <= end) {
+                _ = self.paste_blocks.orderedRemove(block_index);
+            } else {
+                if (block.start >= end) {
+                    block.start -= end - start;
+                    block.end -= end - start;
+                }
+                block_index += 1;
+            }
+        }
         std.mem.copyForwards(u8, text[start..], text[end..]);
         self.line_alloc.shrinkRetainingCapacity(text.len - (end - start));
         self.cursor = start;
-        if (self.width == null and at_end) {
+        if (self.width == null and at_end and !deletes_block) {
             // Erase every column the deleted code points occupied.
             for (0..deleted_width) |_| try self.stdout_writer.writeAll(terminal.backspace_echo);
             try self.stdout_writer.flush();
@@ -209,11 +267,17 @@ pub const LineEditor = struct {
     /// Moves the cursor one code point to the left.
     pub fn moveLeft(self: *LineEditor) !void {
         if (self.cursor == 0) return;
+        for (self.paste_blocks.items) |block| {
+            if (self.cursor > block.start and self.cursor <= block.end) return self.moveTo(block.start);
+        }
         try self.moveTo(self.cursor - backspaceLen(self.line_alloc.written()[0..self.cursor]));
     }
 
     /// Moves the cursor one code point to the right.
     pub fn moveRight(self: *LineEditor) !void {
+        for (self.paste_blocks.items) |block| {
+            if (self.cursor >= block.start and self.cursor < block.end) return self.moveTo(block.end);
+        }
         try self.moveTo(nextCodePointEnd(self.line_alloc.written(), self.cursor));
     }
 
@@ -265,23 +329,28 @@ pub const LineEditor = struct {
     /// and steps back over the tail to the new cursor.
     fn refresh(self: *LineEditor, old_prefix_width: usize) !void {
         if (self.width != null) return self.redraw();
-        const text = self.line_alloc.written();
+        var display = try self.displayText();
+        defer display.text.deinit();
+        const text = display.text.written();
         if (old_prefix_width > 0) try self.stdout_writer.print(terminal.cursor_left, .{old_prefix_width});
         try self.stdout_writer.writeAll(text);
         try self.stdout_writer.writeAll(terminal.clear_to_end_of_line);
-        const tail_width = textWidth(text[self.cursor..]);
+        const tail_width = textWidth(text[display.cursor..]);
         if (tail_width > 0) try self.stdout_writer.print(terminal.cursor_left, .{tail_width});
         try self.stdout_writer.flush();
     }
 
     fn replace(self: *LineEditor, text: []const u8) !void {
+        self.paste_blocks.clearRetainingCapacity();
         self.line_alloc.clearRetainingCapacity();
         try self.line_alloc.writer.writeAll(text);
         self.cursor = text.len;
         if (self.width == null) {
+            var display = try self.displayText();
+            defer display.text.deinit();
             try self.stdout_writer.writeAll(terminal.move_to_line_start);
             try self.stdout_writer.writeAll(terminal.clear_to_end_of_line);
-            try self.stdout_writer.print("{s}{s}", .{ self.prompt, text });
+            try self.stdout_writer.print("{s}{s}", .{ self.prompt, display.text.written() });
             try self.stdout_writer.flush();
             return;
         }
@@ -317,10 +386,12 @@ pub const LineEditor = struct {
             self.cursor_rows = 1;
             return self.redraw();
         }
-        const text = self.line_alloc.written();
+        var display = try self.displayText();
+        defer display.text.deinit();
+        const text = display.text.written();
         try self.stdout_writer.writeAll(self.prompt);
         try self.stdout_writer.writeAll(text);
-        const tail_width = textWidth(text[self.cursor..]);
+        const tail_width = textWidth(text[display.cursor..]);
         if (tail_width > 0) try self.stdout_writer.print(terminal.cursor_left, .{tail_width});
         try self.stdout_writer.flush();
     }
@@ -330,15 +401,17 @@ pub const LineEditor = struct {
     /// when it is not at the end of the text.
     pub fn redraw(self: *LineEditor) !void {
         const width = self.width orelse return;
+        var display = try self.displayText();
+        defer display.text.deinit();
         try self.stdout_writer.writeByte('\r');
         if (self.cursor_rows > 1) {
             try self.stdout_writer.print(terminal.cursor_up, .{self.cursor_rows - 1});
         }
         try self.stdout_writer.writeAll(terminal.erase_display);
         try self.stdout_writer.writeAll(self.prompt);
-        try writeMentionHighlighted(self.stdout_writer, self.line_alloc.written());
+        try self.stdout_writer.writeAll(display.text.written());
 
-        const text = self.line_alloc.written();
+        const text = display.text.written();
         const start_col = markdown.displayWidth(self.prompt);
         const info = rowsNeeded(start_col, width, text);
         if (info.ends_at_edge) {
@@ -350,12 +423,12 @@ pub const LineEditor = struct {
             try self.stdout_writer.writeByte(' ');
         }
         const end_rows = info.rows + @intFromBool(info.ends_at_edge);
-        if (self.cursor == text.len) {
+        if (display.cursor == text.len) {
             self.cursor_rows = end_rows;
         } else {
             // A prefix ending at the edge puts the cursor at the start of the
             // next row, where the following code point is drawn.
-            const prefix = rowsNeeded(start_col, width, text[0..self.cursor]);
+            const prefix = rowsNeeded(start_col, width, text[0..display.cursor]);
             const cursor_rows = prefix.rows + @intFromBool(prefix.ends_at_edge);
             const col = if (prefix.ends_at_edge) 0 else prefix.col;
             if (end_rows > cursor_rows) {
@@ -365,6 +438,43 @@ pub const LineEditor = struct {
             self.cursor_rows = cursor_rows;
         }
         try self.stdout_writer.flush();
+    }
+
+    const DisplayText = struct {
+        text: std.Io.Writer.Allocating,
+        cursor: usize,
+    };
+
+    fn displayText(self: *LineEditor) !DisplayText {
+        var display = std.Io.Writer.Allocating.init(self.line_alloc.allocator);
+        errdefer display.deinit();
+        const source = self.line_alloc.written();
+        var source_index: usize = 0;
+        var cursor: ?usize = if (self.cursor == 0) 0 else null;
+        var block_index: usize = 0;
+        while (source_index < source.len) {
+            if (self.cursor == source_index) cursor = display.written().len;
+            if (block_index < self.paste_blocks.items.len and self.paste_blocks.items[block_index].start == source_index) {
+                const block = self.paste_blocks.items[block_index];
+                const lines = 1 + std.mem.count(u8, source[block.start..block.end], "\n");
+                try display.writer.print("[pasted {d} lines]", .{lines});
+                source_index = block.end;
+                if (self.cursor == source_index) cursor = display.written().len;
+                block_index += 1;
+                continue;
+            }
+            const byte = source[source_index];
+            if (byte == '\n' or byte == '\r') {
+                try display.writer.writeAll("↵");
+            } else if (byte < 0x20 or byte == 0x7f) {
+                try display.writer.writeAll("�");
+            } else {
+                try display.writer.writeByte(byte);
+            }
+            source_index += 1;
+        }
+        if (cursor == null) cursor = display.written().len;
+        return .{ .text = display, .cursor = cursor.? };
     }
 };
 
@@ -948,6 +1058,81 @@ test "isSlashTrigger accepts only a bare slash on an empty prompt" {
     try std.testing.expect(!isSlashTrigger('/', "a"));
     try std.testing.expect(!isSlashTrigger('/', "/"));
     try std.testing.expect(!isSlashTrigger('m', ""));
+}
+
+test "multiline paste stays exact and is rendered as a safe compact block" {
+    var line_alloc = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer line_alloc.deinit();
+    var out = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer out.deinit();
+    var editor = LineEditor.init(&line_alloc, &out.writer, null, 80);
+    defer editor.deinit();
+
+    try editor.appendSlice("before ");
+    try editor.appendPaste("first\r\nsecond\n");
+    try editor.appendSlice(" after");
+
+    try std.testing.expectEqualStrings("before first\r\nsecond\n after", line_alloc.written());
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "[pasted 3 lines]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "first\r\nsecond") == null);
+}
+
+test "multiline paste is one cursor and deletion unit and accepts multiple blocks" {
+    var line_alloc = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer line_alloc.deinit();
+    var out = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer out.deinit();
+    var editor = LineEditor.init(&line_alloc, &out.writer, null, 80);
+    defer editor.deinit();
+
+    try editor.appendPaste("one\ntwo");
+    try editor.appendSlice(" middle ");
+    try editor.appendPaste("three\nfour");
+    try std.testing.expectEqual(@as(usize, 2), editor.paste_blocks.items.len);
+    try editor.backspace();
+
+    try std.testing.expectEqualStrings("one\ntwo middle ", line_alloc.written());
+    try std.testing.expectEqual(@as(usize, 1), editor.paste_blocks.items.len);
+    try editor.moveHome();
+    try editor.deleteForward();
+    try std.testing.expectEqualStrings(" middle ", line_alloc.written());
+    try std.testing.expectEqual(@as(usize, 0), editor.paste_blocks.items.len);
+}
+
+test "multiline paste inserted at the cursor keeps surrounding text editable" {
+    var line_alloc = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer line_alloc.deinit();
+    var out = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer out.deinit();
+    var editor = LineEditor.init(&line_alloc, &out.writer, null, 80);
+    defer editor.deinit();
+
+    try editor.appendSlice("ac");
+    try editor.moveLeft();
+    try editor.appendPaste("one\ntwo");
+    try editor.appendSlice("b");
+    try std.testing.expectEqualStrings("aone\ntwobc", line_alloc.written());
+    try std.testing.expectEqual(@as(usize, 8), editor.paste_blocks.items[0].end);
+}
+
+test "history replacement restores multiline text as editable unblocked text" {
+    var history = prompt_history.History.init(std.testing.allocator, "");
+    defer history.deinit();
+    try history.add("first\nsecond");
+
+    var line_alloc = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer line_alloc.deinit();
+    var out = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer out.deinit();
+    var editor = LineEditor.init(&line_alloc, &out.writer, &history, 80);
+    defer editor.deinit();
+
+    try editor.appendPaste("temporary\npaste");
+    try editor.historyPrevious();
+    try std.testing.expectEqualStrings("first\nsecond", line_alloc.written());
+    try std.testing.expectEqual(@as(usize, 0), editor.paste_blocks.items.len);
+    try editor.backspace();
+    try std.testing.expectEqualStrings("first\nsecon", line_alloc.written());
 }
 
 test "editor methods work when called out of line" {
