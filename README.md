@@ -573,6 +573,49 @@ If LM Studio is running on another machine, point Puny at it:
 puny --url http://192.168.1.42:1234
 ```
 
+### Local in-process inference (llama.cpp)
+
+The default build does not include llama.cpp. To run GGUF models in-process
+with no server, build llama.cpp first and then puny against it. Fetch the
+commit puny is built and tested against from the
+[christianhelle/llama.cpp](https://github.com/christianhelle/llama.cpp) fork,
+so upstream changes and history rewrites cannot break the build:
+
+```bash
+LLAMA_CPP_COMMIT=171527522610996f5f0acf12334e185156ca8f44   # llama.cpp v1.1.0
+git init ../llama.cpp
+git -C ../llama.cpp fetch --depth 1 https://github.com/christianhelle/llama.cpp "$LLAMA_CPP_COMMIT"
+git -C ../llama.cpp checkout FETCH_HEAD
+scripts/build-llama.sh ../llama.cpp       # or scripts/build-llama.ps1 on Windows
+zig build -Dllama=true -Dllama-src=../llama.cpp -Doptimize=ReleaseFast
+```
+
+The llama build needs native targets only and adds several MB to the binary
+(more with GPU backends). Only the CPU backend is wired up so far.
+
+Puny lists GGUF files it finds in these places, so models that LM Studio,
+Unsloth Studio and Ollama already downloaded are reused without copying:
+
+- `~/.cache/puny/models`, or the folder given with `--url`. Put your own
+  `.gguf` files here.
+- LM Studio's downloads folder (from `~/.lmstudio/settings.json`).
+- The Hugging Face hub cache, honoring `HF_HUB_CACHE` and `HF_HOME`. Unsloth
+  Studio downloads land here.
+- Ollama's model store, honoring `OLLAMA_MODELS`.
+
+Puny never writes to those folders. Split GGUF models load from their first
+shard. Multimodal projector (`mmproj`) files and Ollama cloud-only models are
+skipped.
+
+```bash
+puny --provider llama
+```
+
+The context window defaults to 16384 tokens. Set `PUNY_LLAMA_CTX` to change it.
+Use a tool-capable instruct model such as Qwen2.5-Coder-7B-Instruct (Q4_K_M)
+for tool calls. Ollama blobs carry the GGUF chat template but not Ollama's Go
+template, so tool-calling quality depends on the template inside the GGUF.
+
 ### Authenticate
 
 If your provider requires an API token, provide it through the environment, a

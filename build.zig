@@ -4,12 +4,18 @@ pub fn build(b: *std.Build) !void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const docker = b.option(bool, "docker", "Build for Docker container") orelse false;
+    const llama_enabled = b.option(bool, "llama", "Link llama.cpp for in-process inference (native only)") orelse false;
+    const llama_src = b.option([]const u8, "llama-src", "llama.cpp checkout built by scripts/build-llama.* (required with -Dllama=true)");
+    const llama_cfg: ?LlamaBuild = if (llama_enabled) .{
+        .src = llama_src orelse std.process.fatal("-Dllama=true needs -Dllama-src=<llama.cpp checkout>", .{}),
+    } else null;
 
     const build_options = createBuildInfoOptions(b);
     build_options.addOption(bool, "docker", docker);
     build_options.addOption(bool, "slow_tests", false);
+    build_options.addOption(bool, "llama", llama_enabled);
 
-    const exe = addPunyExecutable(b, "puny", target, optimize, build_options);
+    const exe = addPunyExecutable(b, "puny", target, optimize, build_options, llama_cfg);
 
     b.installArtifact(exe);
 
@@ -102,10 +108,10 @@ pub fn build(b: *std.Build) !void {
         }),
     });
 
-    addInstallStep(b, target, build_options, install_release, "install-release", "Build small and install to $HOME/.local/bin", .small);
-    addInstallStep(b, target, build_options, install_release, "install-release-safe", "Build safe and install to $HOME/.local/bin", .safe);
-    addInstallStep(b, target, build_options, install_release, "install-release-fast", "Build fast and install to $HOME/.local/bin", .fast);
-    addInstallStep(b, target, build_options, install_release, "install-debug", "Build Debug and install to $HOME/.local/bin", .debug);
+    addInstallStep(b, target, build_options, install_release, llama_cfg, "install-release", "Build small and install to $HOME/.local/bin", .small);
+    addInstallStep(b, target, build_options, install_release, llama_cfg, "install-release-safe", "Build safe and install to $HOME/.local/bin", .safe);
+    addInstallStep(b, target, build_options, install_release, llama_cfg, "install-release-fast", "Build fast and install to $HOME/.local/bin", .fast);
+    addInstallStep(b, target, build_options, install_release, llama_cfg, "install-debug", "Build Debug and install to $HOME/.local/bin", .debug);
 
     const test_regression_step = b.step("test-regression", "Run cross-platform builds, unit tests, and regression tests");
 
@@ -118,10 +124,16 @@ pub fn build(b: *std.Build) !void {
         "aarch64-windows-gnu",
     };
 
+    // Cross builds never link llama.cpp, so they get their own options with llama off.
+    const cross_options = createBuildInfoOptions(b);
+    cross_options.addOption(bool, "docker", docker);
+    cross_options.addOption(bool, "slow_tests", false);
+    cross_options.addOption(bool, "llama", false);
+
     for (cross_targets) |triple| {
         const cross_query = try std.Target.Query.parse(.{ .arch_os_abi = triple });
         const cross_target = b.resolveTargetQuery(cross_query);
-        const cross_exe = addPunyExecutable(b, b.fmt("puny-{s}", .{triple}), cross_target, optimize, build_options);
+        const cross_exe = addPunyExecutable(b, b.fmt("puny-{s}", .{triple}), cross_target, optimize, cross_options, null);
         const cross_step = b.step(b.fmt("build-{s}", .{triple}), b.fmt("Build for {s}", .{triple}));
         cross_step.dependOn(&cross_exe.step);
         test_regression_step.dependOn(cross_step);
@@ -138,6 +150,7 @@ pub fn build(b: *std.Build) !void {
     const slow_build_options = createBuildInfoOptions(b);
     slow_build_options.addOption(bool, "docker", docker);
     slow_build_options.addOption(bool, "slow_tests", true);
+    slow_build_options.addOption(bool, "llama", llama_enabled);
 
     const slow_tests_root = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
@@ -145,6 +158,7 @@ pub fn build(b: *std.Build) !void {
         .optimize = optimize,
     });
     slow_tests_root.addOptions("build_options", slow_build_options);
+    if (llama_cfg) |cfg| linkLlama(b, slow_tests_root, cfg);
     if (target.result.os.tag == .windows) {
         slow_tests_root.linkSystemLibrary("psapi", .{});
     }
@@ -247,6 +261,7 @@ fn addPunyExecutable(
     target: std.Build.ResolvedTarget,
     optimize: std.lang.Optimize,
     build_options: *std.Build.Step.Options,
+    llama: ?LlamaBuild,
 ) *std.Build.Step.Compile {
     const exe = b.addExecutable(.{
         .name = name,
@@ -256,10 +271,13 @@ fn addPunyExecutable(
             .optimize = optimize,
             // Size builds have no debug info or stack tracing, so unwind
             // tables are dead weight there; dropping them costs no speed.
-            .unwind_tables = if (optimize == .small) .none else null,
+            // llama.cpp is C++ and throws, so it keeps them.
+            .unwind_tables = if (optimize == .small and llama == null) .none else null,
         }),
     });
     exe.root_module.addOptions("build_options", build_options);
+
+    if (llama) |cfg| linkLlama(b, exe.root_module, cfg);
 
     if (target.result.os.tag == .windows) {
         exe.root_module.linkSystemLibrary("psapi", .{});
@@ -275,11 +293,12 @@ fn addInstallStep(
     target: std.Build.ResolvedTarget,
     build_options: *std.Build.Step.Options,
     install_release: *std.Build.Step.Compile,
+    llama: ?LlamaBuild,
     step_name: []const u8,
     description: []const u8,
     optimize: std.lang.Optimize,
 ) void {
-    const exe = addPunyExecutable(b, "puny", target, optimize, build_options);
+    const exe = addPunyExecutable(b, "puny", target, optimize, build_options, llama);
     const install_step = b.step(step_name, description);
     const install = b.addRunArtifact(install_release);
     install.setName(b.fmt("install puny ({s})", .{@tagName(optimize)}));
@@ -345,5 +364,49 @@ fn getGitOutput(allocator: std.mem.Allocator, io: std.Io, argv: []const []const 
             allocator.free(result.stdout);
             return null;
         },
+    }
+}
+
+/// A llama.cpp checkout that scripts/build-llama.* has already built.
+const LlamaBuild = struct {
+    src: []const u8,
+};
+
+/// Links the llama.cpp static libraries and the C++ shim into `module`. Both
+/// sides are built with zig's bundled toolchain, so they share one libc++.
+fn linkLlama(b: *std.Build, module: *std.Build.Module, cfg: LlamaBuild) void {
+    const build_dir = b.pathJoin(&.{ cfg.src, "build-puny" });
+    module.link_libcpp = true;
+
+    const include_dirs = [_][]const u8{ "include", "ggml/include", "common", "vendor", "" };
+    for (include_dirs) |dir| {
+        module.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ cfg.src, dir }) });
+    }
+    module.addIncludePath(b.path("src/providers/llama"));
+    module.addCSourceFile(.{
+        .file = b.path("src/providers/llama/shim.cpp"),
+        .flags = &.{ "-std=c++17", "-Wno-deprecated-declarations" },
+        .language = .cpp,
+    });
+
+    // Link order matters for static archives: users before providers.
+    // llama.cpp drops the `lib` prefix from its ggml archives only on Windows.
+    const is_windows = module.resolved_target.?.result.os.tag == .windows;
+    const ggml_prefix = if (is_windows) "" else "lib";
+    const libs = [_][]const u8{
+        "common/libllama-common.a",
+        "common/libllama-common-base.a",
+        "vendor/cpp-httplib/libcpp-httplib.a",
+        "src/libllama.a",
+        b.fmt("ggml/src/{s}ggml.a", .{ggml_prefix}),
+        b.fmt("ggml/src/{s}ggml-cpu.a", .{ggml_prefix}),
+        b.fmt("ggml/src/{s}ggml-base.a", .{ggml_prefix}),
+    };
+    for (libs) |lib| {
+        module.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ build_dir, lib }) });
+    }
+    if (is_windows) {
+        module.linkSystemLibrary("ws2_32", .{});
+        module.linkSystemLibrary("advapi32", .{});
     }
 }
