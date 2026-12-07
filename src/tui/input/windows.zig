@@ -6,6 +6,8 @@ const line_editor = @import("./line_editor.zig");
 const mention = @import("./mention.zig");
 const slash_picker = @import("../slash_picker.zig");
 const sigint = @import("../../core/sigint.zig");
+const posix_input = @import("./posix.zig");
+const windows_vt = @import("./windows_vt.zig");
 
 const double_tap_window_ns: i96 = 500 * std.time.ns_per_ms;
 
@@ -15,8 +17,20 @@ pub fn readLineWindows(
     editor: *line_editor.LineEditor,
 ) !common.ReadLineResult {
     if (comptime builtin.os.tag != .windows) unreachable;
+    if (editor.multiline_enabled) {
+        return readLineVirtual(allocator, io, editor) catch |err| {
+            if (err == error.Unsupported) return readLineWindowsLegacy(allocator, io, editor);
+            return err;
+        };
+    }
+    return readLineWindowsLegacy(allocator, io, editor);
+}
 
-    const STD_INPUT_HANDLE: u32 = @bitCast(@as(i32, -10));
+fn readLineWindowsLegacy(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    editor: *line_editor.LineEditor,
+) !common.ReadLineResult {
     const hStdin = windows.GetStdHandle(STD_INPUT_HANDLE);
     var first_esc_ts: ?std.Io.Timestamp = null;
     var pending_high: ?u16 = null;
@@ -121,6 +135,46 @@ pub fn readLineWindows(
     }
 }
 
+/// Uses the console's VT input stream only for the chat prompt, where it can
+/// preserve bracketed-paste boundaries.
+fn readLineVirtual(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    editor: *line_editor.LineEditor,
+) !common.ReadLineResult {
+    const h_stdin = windows.GetStdHandle(STD_INPUT_HANDLE);
+    var original_mode: windows.DWORD = undefined;
+    if (windows.GetConsoleMode(h_stdin, &original_mode) == .FALSE) return error.Unsupported;
+    const original_input_code_page = windows.GetConsoleCP();
+    if (original_input_code_page == 0) return error.Unsupported;
+    // VT input is read as bytes, so pin the console's input encoding to UTF-8.
+    if (windows.SetConsoleCP(windows.CP_UTF8) == .FALSE) return error.Unsupported;
+    defer _ = windows.SetConsoleCP(original_input_code_page);
+    if (windows.SetConsoleMode(h_stdin, original_mode | windows.ENABLE_VIRTUAL_TERMINAL_INPUT) == .FALSE) return error.Unsupported;
+    defer _ = windows.SetConsoleMode(h_stdin, original_mode);
+
+    var source = VtSource{ .handle = h_stdin };
+    return posix_input.readLineFrom(allocator, io, editor, &source, false);
+}
+
+const VtSource = struct {
+    handle: windows.HANDLE,
+
+    pub fn read(self: *VtSource) !?u8 {
+        var byte: u8 = undefined;
+        var count: windows.DWORD = 0;
+        if (windows.ReadFile(self.handle, &byte, 1, &count, null) == .FALSE) return error.ReadFailed;
+        if (count == 0) return null;
+        return byte;
+    }
+
+    pub fn readWithTimeout(self: *VtSource, timeout_ms: i32) !?u8 {
+        return windows_vt.readWithTimeout(self.handle, timeout_ms);
+    }
+
+    pub fn suspendJob(_: *VtSource) void {}
+};
+
 /// Encodes a Unicode scalar as UTF-8 and appends it as one slice so the
 /// editor redraws once instead of per byte.
 fn appendScalar(editor: *line_editor.LineEditor, cp: u21) !void {
@@ -137,6 +191,8 @@ const windows = if (builtin.os.tag == .windows) struct {
     pub const VK_RETURN: u16 = 0x0D;
     pub const VK_BACK: u16 = 0x08;
     pub const VK_ESCAPE: u16 = 0x1B;
+    pub const ENABLE_VIRTUAL_TERMINAL_INPUT: DWORD = 0x0200;
+    pub const CP_UTF8: u32 = 65001;
     pub const KEY_EVENT: u16 = 0x0001;
     pub const LEFT_CTRL_PRESSED: DWORD = 0x0008;
     pub const RIGHT_CTRL_PRESSED: DWORD = 0x0004;
@@ -164,4 +220,11 @@ const windows = if (builtin.os.tag == .windows) struct {
 
     pub extern "kernel32" fn GetStdHandle(dwStdHandle: DWORD) callconv(.winapi) HANDLE;
     pub extern "kernel32" fn ReadConsoleInputW(hConsoleInput: HANDLE, lpBuffer: *INPUT_RECORD, nLength: DWORD, lpNumberOfEventsRead: *DWORD) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn ReadFile(hFile: HANDLE, lpBuffer: *anyopaque, nNumberOfBytesToRead: DWORD, lpNumberOfBytesRead: *DWORD, lpOverlapped: ?*anyopaque) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn GetConsoleMode(hConsoleHandle: HANDLE, lpMode: *DWORD) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn SetConsoleMode(hConsoleHandle: HANDLE, dwMode: DWORD) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn GetConsoleCP() callconv(.winapi) u32;
+    pub extern "kernel32" fn SetConsoleCP(wCodePageID: u32) callconv(.winapi) BOOL;
 } else void{};
+
+const STD_INPUT_HANDLE: u32 = @bitCast(@as(i32, -10));

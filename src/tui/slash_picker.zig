@@ -11,6 +11,7 @@ const builtin = @import("builtin");
 const ansi = @import("ansi.zig");
 const completion = @import("completion.zig");
 const line_editor = @import("input/line_editor.zig");
+const windows_vt = @import("input/windows_vt.zig");
 const terminal = @import("terminal.zig");
 const text_width = @import("markdown/width.zig");
 
@@ -279,7 +280,8 @@ pub fn completeSlash(allocator: std.mem.Allocator, io: std.Io, editor: *line_edi
 }
 
 /// Keys the picker understands. `tab` accepts and keeps editing, `enter`
-/// accepts and submits.
+/// accepts and submits. `paste` reports a bracketed paste that was consumed
+/// whole, so its payload never reaches the prompt as keys.
 pub const Key = union(enum) {
     up,
     down,
@@ -288,6 +290,7 @@ pub const Key = union(enum) {
     escape,
     backspace,
     char: u8,
+    paste,
     unknown,
 };
 
@@ -378,6 +381,9 @@ pub const State = struct {
                 return .{ .accept = .{ .submit = true } };
             },
             .escape, .unknown => return .cancel,
+            // The paste payload was already consumed, so nothing in it can
+            // filter the list, close the picker, or submit the prompt.
+            .paste => return .ignore,
         }
     }
 };
@@ -455,7 +461,7 @@ pub fn open(
     } else blk: {
         var stdout_buffer: [4096]u8 = undefined;
         var stdout_file_writer: std.Io.File.Writer = .init(.stdout(), io, &stdout_buffer);
-        var reader = KeyReader{};
+        var reader = KeyReader{ .virtual_input = windowsVirtualInputEnabled() };
         break :blk try runPicker(allocator, &stdout_file_writer.interface, &reader, items, screenWidth());
     };
 
@@ -484,47 +490,23 @@ fn readWithPoll(buffer: *[1]u8) bool {
 /// Reads keys straight from the terminal, interpreting the same escape
 /// sequences as `file_picker.KeyReader` plus Tab.
 const KeyReader = struct {
+    virtual_input: bool = false,
+
     fn read(self: *KeyReader) Key {
-        return if (builtin.os.tag == .windows) self.readWindows() else self.readPosix();
+        if (builtin.os.tag == .windows) {
+            if (self.virtual_input) {
+                var source = WindowsVtSource{ .handle = windows_api.GetStdHandle(@bitCast(@as(i32, -10))) };
+                return readVtKey(&source);
+            }
+            return self.readWindows();
+        }
+        return self.readPosix();
     }
 
     fn readPosix(self: *KeyReader) Key {
         _ = self;
-        const posix = std.posix;
-        var byte: [1]u8 = undefined;
-        const n = posix.read(0, &byte) catch return .unknown;
-        if (n == 0) return .unknown;
-        if (byte[0] != 0x1b) return decodeByte(byte[0]);
-
-        // An escape may lead an arrow sequence. Read it one byte at a time so
-        // keys typed after the picker closes stay in the terminal buffer for
-        // the prompt instead of being consumed and dropped here.
-        var second: [1]u8 = undefined;
-        if (!readWithPoll(&second)) return .escape;
-        if (second[0] != '[') {
-            // SS3 is not a picker key, but swallow its final byte so it
-            // cannot leak into the prompt as literal text.
-            if (second[0] == 'O') {
-                var third: [1]u8 = undefined;
-                _ = readWithPoll(&third);
-            }
-            return .escape;
-        }
-
-        // Consume the CSI parameter and intermediate bytes up to the final
-        // byte; only the arrow keys are mapped, as before.
-        while (true) {
-            var next: [1]u8 = undefined;
-            if (!readWithPoll(&next)) return .unknown;
-            if (next[0] >= 0x40 and next[0] <= 0x7e) {
-                return switch (next[0]) {
-                    'A' => .up,
-                    'B' => .down,
-                    else => .unknown,
-                };
-            }
-            if (next[0] < 0x20 or next[0] > 0x3f) return .unknown;
-        }
+        var source = PosixVtSource{};
+        return readVtKey(&source);
     }
 
     fn readWindows(self: *KeyReader) Key {
@@ -562,6 +544,95 @@ const KeyReader = struct {
     }
 };
 
+const PosixVtSource = struct {
+    fn read(_: *@This()) ?u8 {
+        const posix = std.posix;
+        var byte: [1]u8 = undefined;
+        const n = posix.read(0, &byte) catch return null;
+        return if (n == 0) null else byte[0];
+    }
+
+    fn readWithTimeout(_: *@This()) ?u8 {
+        var byte: [1]u8 = undefined;
+        return if (readWithPoll(&byte)) byte[0] else null;
+    }
+};
+
+fn windowsVirtualInputEnabled() bool {
+    if (comptime builtin.os.tag != .windows) return false;
+    const handle = windows_api.GetStdHandle(@bitCast(@as(i32, -10)));
+    var mode: windows_api.DWORD = undefined;
+    return windows_api.GetConsoleMode(handle, &mode) != .FALSE and
+        mode & windows_api.ENABLE_VIRTUAL_TERMINAL_INPUT != 0;
+}
+
+const WindowsVtSource = struct {
+    handle: windows_api.HANDLE,
+
+    fn read(self: *@This()) ?u8 {
+        var byte: u8 = undefined;
+        var count: windows_api.DWORD = 0;
+        if (windows_api.ReadFile(self.handle, &byte, 1, &count, null) == .FALSE or count == 0) return null;
+        return byte;
+    }
+
+    fn readWithTimeout(self: *@This()) ?u8 {
+        return windows_vt.readWithTimeout(self.handle, 30) catch null;
+    }
+};
+
+/// End marker of a bracketed paste, so a paste can be consumed whole instead
+/// of being read key by key.
+const paste_end = "\x1b[201~";
+
+fn readVtKey(source: anytype) Key {
+    const byte = source.read() orelse return .unknown;
+    if (byte != 0x1b) return decodeByte(byte);
+    const second = source.readWithTimeout() orelse return .escape;
+    if (second != '[') {
+        if (second == 'O') _ = source.readWithTimeout();
+        return .escape;
+    }
+    var params: [8]u8 = undefined;
+    var len: usize = 0;
+    while (source.readWithTimeout()) |next| {
+        if (next >= 0x40 and next <= 0x7e) {
+            // A bracketed paste is one unit: consume its payload and the end
+            // marker here so its newlines never reach the prompt as keys.
+            if (next == '~' and std.mem.eql(u8, params[0..len], "200")) {
+                skipPastePayload(source);
+                return .paste;
+            }
+            return switch (next) {
+                'A' => .up,
+                'B' => .down,
+                else => .unknown,
+            };
+        }
+        if (next < 0x20 or next > 0x3f) return .unknown;
+        if (len < params.len) {
+            params[len] = next;
+            len += 1;
+        }
+    }
+    return .unknown;
+}
+
+/// Reads and discards a bracketed paste payload through its end marker so the
+/// bytes are never treated as picker keys. Blocks like an ordinary read, since
+/// the end marker always arrives, and stops at end of input.
+fn skipPastePayload(source: anytype) void {
+    var matched: usize = 0;
+    while (source.read()) |byte| {
+        if (byte == paste_end[matched]) {
+            matched += 1;
+            if (matched == paste_end.len) return;
+        } else {
+            matched = if (byte == paste_end[0]) 1 else 0;
+        }
+    }
+}
+
 /// Maps a single input byte to a picker key.
 fn decodeByte(byte: u8) Key {
     return switch (byte) {
@@ -577,7 +648,7 @@ const windows_api = if (builtin.os.tag == .windows) struct {
     pub const BOOL = std.os.windows.BOOL;
     pub const DWORD = std.os.windows.DWORD;
     pub const HANDLE = std.os.windows.HANDLE;
-
+    pub const ENABLE_VIRTUAL_TERMINAL_INPUT: DWORD = 0x0200;
     pub const VK_RETURN: u16 = 0x0D;
     pub const VK_BACK: u16 = 0x08;
     pub const VK_TAB: u16 = 0x09;
@@ -625,6 +696,8 @@ const windows_api = if (builtin.os.tag == .windows) struct {
     };
 
     pub extern "kernel32" fn GetStdHandle(dwStdHandle: DWORD) callconv(.winapi) HANDLE;
+    pub extern "kernel32" fn GetConsoleMode(hConsoleHandle: HANDLE, lpMode: *DWORD) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn ReadFile(hFile: HANDLE, lpBuffer: *u8, nNumberOfBytesToRead: DWORD, lpNumberOfBytesRead: *DWORD, lpOverlapped: ?*anyopaque) callconv(.winapi) BOOL;
     pub extern "kernel32" fn ReadConsoleInputW(hConsoleInput: HANDLE, lpBuffer: *INPUT_RECORD, nLength: DWORD, lpNumberOfEventsRead: *DWORD) callconv(.winapi) BOOL;
 } else void{};
 
@@ -868,6 +941,107 @@ test "cleanup erases the picker and returns to the input row" {
     defer out.deinit();
     try cleanup(&out.writer, 3);
     try std.testing.expectEqualStrings("\x1b[3A\x1b[J\x1b[1A\r", out.written());
+}
+
+test "VT picker filters and accepts a command with Enter" {
+    const Source = struct {
+        bytes: []const u8,
+        pos: usize = 0,
+        fn read(self: *@This()) ?u8 {
+            if (self.pos == self.bytes.len) return null;
+            defer self.pos += 1;
+            return self.bytes[self.pos];
+        }
+        fn readWithTimeout(self: *@This()) ?u8 {
+            return self.read();
+        }
+    };
+    const Reader = struct {
+        source: Source,
+        fn read(self: *@This()) Key {
+            return readVtKey(&self.source);
+        }
+    };
+    const items = [_]completion.Item{
+        .{ .name = "/stats", .hint = "", .description = "Statistics", .kind = .command, .takes_arg = false },
+    };
+    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer output.deinit();
+    var reader = Reader{ .source = .{ .bytes = "stats\r" } };
+    const accepted = (try runPicker(std.testing.allocator, &output.writer, &reader, &items, 80)).?;
+    defer std.testing.allocator.free(accepted.text);
+    try std.testing.expectEqualStrings("/stats", accepted.text);
+    try std.testing.expect(accepted.submit);
+
+    var arrows = Source{ .bytes = "\x1b[A\x1b[B\t\x1b" };
+    try std.testing.expectEqual(Key.up, readVtKey(&arrows));
+    try std.testing.expectEqual(Key.down, readVtKey(&arrows));
+    try std.testing.expectEqual(Key.tab, readVtKey(&arrows));
+    try std.testing.expectEqual(Key.escape, readVtKey(&arrows));
+}
+
+test "a bracketed paste is consumed whole and never reaches the picker" {
+    const Source = struct {
+        bytes: []const u8,
+        pos: usize = 0,
+        fn read(self: *@This()) ?u8 {
+            if (self.pos == self.bytes.len) return null;
+            defer self.pos += 1;
+            return self.bytes[self.pos];
+        }
+        fn readWithTimeout(self: *@This()) ?u8 {
+            return self.read();
+        }
+    };
+    var source = Source{ .bytes = "\x1b[200~/model\r\nmore\ttext\x1b[201~" };
+
+    try std.testing.expectEqual(Key.paste, readVtKey(&source));
+    // Every payload byte was consumed, so the next key comes after the marker.
+    try std.testing.expectEqual(@as(?u8, null), source.read());
+}
+
+test "a bracketed paste does not cancel filtering or submit its payload" {
+    const Source = struct {
+        bytes: []const u8,
+        pos: usize = 0,
+        fn read(self: *@This()) ?u8 {
+            if (self.pos == self.bytes.len) return null;
+            defer self.pos += 1;
+            return self.bytes[self.pos];
+        }
+        fn readWithTimeout(self: *@This()) ?u8 {
+            return self.read();
+        }
+    };
+    const Reader = struct {
+        source: Source,
+        fn read(self: *@This()) Key {
+            return readVtKey(&self.source);
+        }
+    };
+    const items = [_]completion.Item{
+        .{ .name = "/stats", .hint = "", .description = "Statistics", .kind = .command, .takes_arg = false },
+        .{ .name = "/start", .hint = "", .description = "Start", .kind = .command, .takes_arg = false },
+    };
+    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer output.deinit();
+    var reader = Reader{ .source = .{ .bytes = "sta\x1b[200~/quit\r\n\x1b[201~ts\r" } };
+
+    const accepted = (try runPicker(std.testing.allocator, &output.writer, &reader, &items, 80)).?;
+    defer std.testing.allocator.free(accepted.text);
+    try std.testing.expectEqualStrings("/stats", accepted.text);
+    try std.testing.expect(accepted.submit);
+    try std.testing.expectEqual(reader.source.bytes.len, reader.source.pos);
+}
+
+test "a paste does not submit or cancel the picker" {
+    var state = try State.init(std.testing.allocator, &test_items);
+    defer state.deinit(std.testing.allocator);
+    const before = state.match_indices.items.len;
+
+    try expectStep(.ignore, try state.apply(std.testing.allocator, &test_items, .paste));
+    try std.testing.expectEqual(before, state.match_indices.items.len);
+    try std.testing.expectEqual(@as(usize, 0), state.filter.items.len);
 }
 
 test "decodeByte maps the picker's keys" {

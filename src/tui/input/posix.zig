@@ -21,17 +21,36 @@ pub fn readLinePosix(
     return readLineFrom(allocator, io, editor, &stdin, cancel.eraseIsCtrlH());
 }
 
+fn setBracketedPaste(editor: *line_editor.LineEditor, enable: bool) !void {
+    try editor.stdout_writer.writeAll(if (enable) "\x1b[?2004h" else "\x1b[?2004l");
+    try editor.stdout_writer.flush();
+}
+
 /// Edits the prompt from the bytes of `source`, which provides `read()`
 /// (blocks; null at end of input), `readWithTimeout(ms)` (null when
 /// nothing arrives in time), and `suspendJob()` (returns once the stopped
 /// job is continued).
-fn readLineFrom(
+pub fn readLineFrom(
     allocator: std.mem.Allocator,
     io: std.Io,
     editor: *line_editor.LineEditor,
     source: anytype,
     erase_is_ctrl_h: bool,
 ) !common.ReadLineResult {
+    const bracketed_paste = editor.multiline_enabled and (std.Io.File.stdout().isTty(io) catch false);
+    return readLineFromWithPasteMode(allocator, io, editor, source, erase_is_ctrl_h, bracketed_paste);
+}
+
+fn readLineFromWithPasteMode(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    editor: *line_editor.LineEditor,
+    source: anytype,
+    erase_is_ctrl_h: bool,
+    bracketed_paste: bool,
+) !common.ReadLineResult {
+    if (bracketed_paste) try setBracketedPaste(editor, true);
+    defer if (bracketed_paste) setBracketedPaste(editor, false) catch {};
     var first_esc_ts: ?std.Io.Timestamp = null;
 
     // One byte per pass until Enter submits, Ctrl+C interrupts, a double Esc
@@ -55,8 +74,10 @@ fn readLineFrom(
             // Raw mode turns the terminal's suspend key off, so stop the job
             // here and bring the prompt back once the shell continues it.
             terminal.control.sub => {
+                if (bracketed_paste) try setBracketedPaste(editor, false);
                 try editor.leave();
                 source.suspendJob();
+                if (bracketed_paste) try setBracketedPaste(editor, true);
                 try editor.reshow();
             },
             // Ctrl+D deletes forward, and cancels only on an empty prompt.
@@ -81,9 +102,17 @@ fn readLineFrom(
                                 try editor.moveEnd();
                                 return .cancelled;
                             }
-                            try editor.handleKey(keys.withAlt(try readCsi(source)));
+                            const sequence = try readCsiSequence(source);
+                            if (!try handleSpecialCsi(editor, source, sequence)) {
+                                try editor.handleKey(keys.withAlt(keys.decodeCsi(sequence.parameterSlice(), sequence.final)));
+                            }
                         },
-                        terminal.csi_leader => try editor.handleKey(try readCsi(source)),
+                        terminal.csi_leader => {
+                            const sequence = try readCsiSequence(source);
+                            if (!try handleSpecialCsi(editor, source, sequence)) {
+                                try editor.handleKey(keys.decodeCsi(sequence.parameterSlice(), sequence.final));
+                            }
+                        },
                         terminal.ss3_leader => {
                             const final = try source.readWithTimeout(terminal.escape_sequence_timeout_ms) orelse continue;
                             try editor.handleKey(keys.decodeSs3(final));
@@ -129,21 +158,55 @@ fn readLineFrom(
     }
 }
 
+const CsiSequence = struct {
+    params: [16]u8,
+    len: usize,
+    final: u8,
+
+    fn parameterSlice(self: *const CsiSequence) []const u8 {
+        return self.params[0..self.len];
+    }
+};
+
+fn handleSpecialCsi(editor: *line_editor.LineEditor, source: anytype, sequence: CsiSequence) !bool {
+    const params = sequence.parameterSlice();
+    if (editor.multiline_enabled and sequence.final == '~' and std.mem.eql(u8, params, "200")) {
+        try readBracketedPaste(editor, source);
+        return true;
+    }
+    return false;
+}
+
+fn readBracketedPaste(editor: *line_editor.LineEditor, source: anytype) !void {
+    const terminator = "\x1b[201~";
+    var paste = std.Io.Writer.Allocating.init(editor.line_alloc.allocator);
+    defer paste.deinit();
+    while (try source.read()) |byte| {
+        try paste.writer.writeByte(byte);
+        if (std.mem.endsWith(u8, paste.written(), terminator)) {
+            paste.shrinkRetainingCapacity(paste.written().len - terminator.len);
+            try editor.appendPaste(paste.written());
+            return;
+        }
+    }
+    return error.IncompleteBracketedPaste;
+}
+
 /// Reads the rest of a CSI sequence after `ESC [` and decodes it. Parameter
 /// bytes beyond the buffer are consumed but dropped.
-fn readCsi(source: anytype) !keys.Key {
+fn readCsiSequence(source: anytype) !CsiSequence {
     var params: [16]u8 = undefined;
     var len: usize = 0;
     while (try source.readWithTimeout(terminal.escape_sequence_timeout_ms)) |byte| {
         // Parameter and intermediate bytes run from 0x20 to 0x3F; anything
         // else ends the sequence.
-        if (byte < 0x20 or byte > 0x3F) return keys.decodeCsi(params[0..len], byte);
+        if (byte < 0x20 or byte > 0x3F) return .{ .params = params, .len = len, .final = byte };
         if (len < params.len) {
             params[len] = byte;
             len += 1;
         }
     }
-    return .unknown;
+    return .{ .params = params, .len = 0, .final = 0 };
 }
 
 /// Reads terminal input from stdin (fd 0).
@@ -233,6 +296,115 @@ fn expectReadLine(
 test "readLineFrom submits typed text on Enter" {
     try expectReadLine(&input("hello\r"), false, .submitted, "hello");
     try expectReadLine(&input("hi\n"), false, .submitted, "hi");
+}
+
+test "readLineFrom inserts bracketed paste as exact data without interpreting it" {
+    const allocator = std.testing.allocator;
+    var line_alloc = std.Io.Writer.Allocating.init(allocator);
+    defer line_alloc.deinit();
+    var out = std.Io.Writer.Allocating.init(allocator);
+    defer out.deinit();
+    var editor = line_editor.LineEditor.init(&line_alloc, &out.writer, null, 80);
+    defer editor.deinit();
+    editor.multiline_enabled = true;
+    const payload = "/command\r\n@file\nhéllo 🧪\n\x1b[31m\n";
+    var source: TestSource = .{ .events = &input("\x1b[200~" ++ payload ++ "\x1b[201~\r") };
+
+    const result = try readLineFrom(allocator, std.testing.io, &editor, &source, false);
+
+    try std.testing.expectEqualStrings(payload, result.submitted);
+    try std.testing.expectEqual(@as(usize, 1), editor.paste_blocks.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), payload) == null);
+}
+
+test "readLineFrom reports EOF inside bracketed paste instead of dropping it" {
+    const allocator = std.testing.allocator;
+    var line_alloc = std.Io.Writer.Allocating.init(allocator);
+    defer line_alloc.deinit();
+    var out = std.Io.Writer.Allocating.init(allocator);
+    defer out.deinit();
+    var editor = line_editor.LineEditor.init(&line_alloc, &out.writer, null, 80);
+    defer editor.deinit();
+    editor.multiline_enabled = true;
+    var source: TestSource = .{ .events = &input("before\x1b[200~partial paste") };
+
+    try std.testing.expectError(
+        error.IncompleteBracketedPaste,
+        readLineFrom(allocator, std.testing.io, &editor, &source, false),
+    );
+    try std.testing.expectEqualStrings("before", line_alloc.written());
+}
+
+test "readLineFrom ignores modified Enter reports while plain Enter submits" {
+    const allocator = std.testing.allocator;
+    var line_alloc = std.Io.Writer.Allocating.init(allocator);
+    defer line_alloc.deinit();
+    var out = std.Io.Writer.Allocating.init(allocator);
+    defer out.deinit();
+    var editor = line_editor.LineEditor.init(&line_alloc, &out.writer, null, 80);
+    defer editor.deinit();
+    editor.multiline_enabled = true;
+    var source: TestSource = .{ .events = &input("first\x1b[13;2u\x1b[13;2~second\r") };
+
+    const result = try readLineFrom(allocator, std.testing.io, &editor, &source, false);
+
+    try std.testing.expectEqualStrings("firstsecond", result.submitted);
+}
+
+test "readLineFrom restores bracketed paste mode on cancellation and read errors" {
+    const allocator = std.testing.allocator;
+    var line_alloc = std.Io.Writer.Allocating.init(allocator);
+    defer line_alloc.deinit();
+    var out = std.Io.Writer.Allocating.init(allocator);
+    defer out.deinit();
+    var editor = line_editor.LineEditor.init(&line_alloc, &out.writer, null, 80);
+    defer editor.deinit();
+    editor.multiline_enabled = true;
+    var source: TestSource = .{ .events = &input("\x1b\x1b") };
+
+    const cancelled = try readLineFromWithPasteMode(allocator, std.testing.io, &editor, &source, false, true);
+
+    try std.testing.expectEqual(common.ReadLineResult.cancelled, cancelled);
+    try std.testing.expectEqualStrings("\x1b[?2004h\x1b[?2004l", out.written());
+
+    const FailedSource = struct {
+        fn read(_: *@This()) !?u8 {
+            return error.ReadFailed;
+        }
+
+        fn readWithTimeout(_: *@This(), _: i32) !?u8 {
+            return null;
+        }
+
+        fn suspendJob(_: *@This()) void {}
+    };
+    out.clearRetainingCapacity();
+    var failed: FailedSource = .{};
+
+    try std.testing.expectError(
+        error.ReadFailed,
+        readLineFromWithPasteMode(allocator, std.testing.io, &editor, &failed, false, true),
+    );
+    try std.testing.expectEqualStrings("\x1b[?2004h\x1b[?2004l", out.written());
+}
+
+test "readLineFrom disables bracketed paste mode while suspended and restores it" {
+    const allocator = std.testing.allocator;
+    var line_alloc = std.Io.Writer.Allocating.init(allocator);
+    defer line_alloc.deinit();
+    var out = std.Io.Writer.Allocating.init(allocator);
+    defer out.deinit();
+    var editor = line_editor.LineEditor.init(&line_alloc, &out.writer, null, 80);
+    defer editor.deinit();
+    editor.multiline_enabled = true;
+    var source: TestSource = .{ .events = &input("\x1aa\r") };
+
+    const result = try readLineFromWithPasteMode(allocator, std.testing.io, &editor, &source, false, true);
+
+    try std.testing.expectEqualStrings("a", result.submitted);
+    try std.testing.expectEqual(@as(usize, 1), source.suspends);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, out.written(), "\x1b[?2004h"));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, out.written(), "\x1b[?2004l"));
 }
 
 test "readLineFrom returns eof when input ends" {

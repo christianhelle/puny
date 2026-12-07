@@ -34,7 +34,7 @@ pub const History = struct {
 
     pub fn load(self: *History, io: std.Io) !void {
         const cwd = std.Io.Dir.cwd();
-        const data = cwd.readFileAlloc(io, self.path, self.allocator, std.Io.Limit.limited(1024 * 1024)) catch |err|
+        const data = cwd.readFileAlloc(io, self.path, self.allocator, .unlimited) catch |err|
             switch (err) {
                 error.FileNotFound => return,
                 else => |e| return e,
@@ -94,18 +94,20 @@ pub const History = struct {
     pub fn add(self: *History, text: []const u8) !void {
         if (text.len == 0) return;
 
-        const trimmed = std.mem.trim(u8, text, &std.ascii.whitespace);
-        if (trimmed.len == 0) return;
-        if (std.mem.startsWith(u8, trimmed, "/") and !isFileCommand(trimmed)) return;
-        if (std.mem.startsWith(u8, trimmed, "/file ") and fileSourceHasCredentials(trimmed["/file ".len..])) return;
+        const multiline = std.mem.indexOfAny(u8, text, "\r\n") != null;
+        const entry = if (multiline) text else std.mem.trim(u8, text, &std.ascii.whitespace);
+        const command = std.mem.trim(u8, entry, &std.ascii.whitespace);
+        if (entry.len == 0 or command.len == 0) return;
+        if (std.mem.startsWith(u8, command, "/") and !isFileCommand(command)) return;
+        if (std.mem.startsWith(u8, command, "/file ") and fileSourceHasCredentials(command["/file ".len..])) return;
 
         // Avoid consecutive duplicates.
         if (self.entries.items.len > 0) {
             const last = self.entries.items[self.entries.items.len - 1];
-            if (std.mem.eql(u8, last, trimmed)) return;
+            if (std.mem.eql(u8, last, entry)) return;
         }
 
-        const copy = try self.allocator.dupe(u8, trimmed);
+        const copy = try self.allocator.dupe(u8, entry);
         try self.entries.append(self.allocator, copy);
 
         while (self.entries.items.len > self.max_entries) {
@@ -502,6 +504,45 @@ test "add trims surrounding whitespace" {
     try history.add("  hello world  ");
     try std.testing.expectEqual(@as(usize, 1), history.entries.items.len);
     try std.testing.expectEqualStrings("hello world", history.entries.items[0]);
+}
+
+test "add preserves multiline prompt whitespace and trailing line breaks" {
+    var history = History.init(std.testing.allocator, "");
+    defer history.deinit();
+
+    try history.add("  first\r\nsecond\n ");
+
+    try std.testing.expectEqual(@as(usize, 1), history.entries.items.len);
+    try std.testing.expectEqualStrings("  first\r\nsecond\n ", history.entries.items[0]);
+}
+
+test "load and save round trip multiline prompts larger than one megabyte" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = try std.process.currentPathAlloc(io, allocator);
+    defer allocator.free(cwd);
+    const path = try std.fs.path.join(allocator, &.{ cwd, "zig-out", "test-long-prompt-history.json" });
+    defer allocator.free(path);
+    std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+
+    const text = try allocator.alloc(u8, 1024 * 1024 + 8);
+    defer allocator.free(text);
+    @memset(text, 'x');
+    @memcpy(text[text.len - 2 ..], "\r\n");
+
+    {
+        var history = History.init(allocator, path);
+        defer history.deinit();
+        try history.add(text);
+        try history.save(io);
+    }
+
+    var restored = History.init(allocator, path);
+    defer restored.deinit();
+    try restored.load(io);
+    try std.testing.expectEqual(@as(usize, 1), restored.entries.items.len);
+    try std.testing.expectEqualSlices(u8, text, restored.entries.items[0]);
 }
 
 test "previous returns null for an empty history" {
